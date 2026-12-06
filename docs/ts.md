@@ -43,7 +43,9 @@ and exit 2. There is no `ts log` command: read the search log with
   `--verbose` (long form only: `-v` is version) streams the per-search trace
   to stderr while stdout keeps one clean path per line. `--type` rejects
   anything but `video`, `image`, `all` with exit 2. A missing index reads
-  empty, never created.
+  empty, never created. Files under an offline folder (an ejected or
+  disconnected drive) are never returned; they stay indexed and reappear when
+  the drive comes back.
 - `ts candidates <query> [--json]` — the raw candidate paths behind a query:
   the OR-widened set the engine then filters. This is what the app calls per
   search, applying the viewer's own field and media-type filters itself.
