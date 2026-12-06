@@ -1697,6 +1697,12 @@ function Player({
   const addonOpenRef = useRef(false);
   const popoverOpenRef = useRef(false);
   const refreshNativeBounds = useRef<(() => void) | undefined>(undefined);
+  // The window is resized by the compositor some time after fullscreen is
+  // toggled (a tiling extension snaps it back into its tile), and the native
+  // surface keeps stale pixels at its old size meanwhile. It stays hidden
+  // from the toggle until the window has stopped resizing.
+  const nativeSettleTimer = useRef<number | undefined>(undefined);
+  const nativeFullscreenSeen = useRef(false);
   const addonVideoGeneration = useRef(0);
   useLayoutEffect(() => {
     addonVideoGeneration.current += 1;
@@ -2246,6 +2252,15 @@ function Player({
     // so the playback poll also asks for them — until it finds some, or until
     // the file has clearly had long enough to report that it has none.
     let subtitleLookupsLeft = 20;
+    const settleDelay = 250;
+    const settleThen = () => {
+      window.clearTimeout(nativeSettleTimer.current);
+      nativeSettleTimer.current = window.setTimeout(() => {
+        nativeSettleTimer.current = undefined;
+        // The effect that started the wait may have been replaced since.
+        refreshNativeBounds.current?.();
+      }, settleDelay);
+    };
     const updateBounds = () => {
       const bounds = surface.getBoundingClientRect();
       const controls = playerControls.current?.getBoundingClientRect();
@@ -2276,17 +2291,27 @@ function Player({
         // The Add-ons menu drops over the picture, and GTK paints the native
         // surface above it, so the picture steps aside while the menu is open.
         visible:
+          nativeSettleTimer.current === undefined &&
           !addonOpenRef.current &&
           !popoverOpenRef.current &&
           visibleWidth > 0 &&
           visibleHeight > 0,
       }).catch((reason: unknown) => setError(errorMessage(reason)));
     };
+    if (nativeFullscreenSeen.current !== fullscreen) {
+      nativeFullscreenSeen.current = fullscreen;
+      settleThen();
+    }
     updateBounds();
     refreshNativeBounds.current = updateBounds;
     const observer = new ResizeObserver(updateBounds);
     observer.observe(surface);
-    window.addEventListener("resize", updateBounds);
+    const onWindowResize = () => {
+      // Still settling: each resize pushes the reveal back.
+      if (nativeSettleTimer.current !== undefined) settleThen();
+      updateBounds();
+    };
+    window.addEventListener("resize", onWindowResize);
     const poll = window.setInterval(() => {
       const generation = playbackPositionGeneration.current;
       void nativePlaybackState()
@@ -2325,7 +2350,7 @@ function Player({
     return () => {
       refreshNativeBounds.current = undefined;
       observer.disconnect();
-      window.removeEventListener("resize", updateBounds);
+      window.removeEventListener("resize", onWindowResize);
       window.clearInterval(poll);
     };
   }, [
