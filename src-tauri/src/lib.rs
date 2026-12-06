@@ -578,11 +578,12 @@ fn launch_preview(launched: State<'_, LaunchRequest>) -> Option<LaunchPreview> {
         launch::LaunchIntent::Media(path) => {
             // Only folder and file launches speak `path:`; a playlist has no
             // query, matching what `launch_page` reports.
-            (path.is_dir() || search::is_supported_media(path, search::MediaType::Both))
-                .then(|| LaunchPreview {
+            (path.is_dir() || search::is_supported_media(path, search::MediaType::Both)).then(
+                || LaunchPreview {
                     query: query_for_location(path),
                     addon_search: None,
-                })
+                },
+            )
         }
     }
 }
