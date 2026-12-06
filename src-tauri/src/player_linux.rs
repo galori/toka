@@ -825,6 +825,25 @@ struct VideoBounds {
     visible: bool,
 }
 
+/// GTK3's Wayland backend leaves the video's GL subsurface stale when the
+/// compositor resizes the window after a fullscreen toggle (Tiling Shell
+/// animates a snapped window back into its tile): the old picture flickers
+/// across the window behind the controls. The same surface is clean under
+/// XWayland, so Toka asks for X11 unless the user has chosen a backend.
+fn gdk_backend_to_force(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    match current {
+        Some(value) if !value.is_empty() => None,
+        _ => Some("x11"),
+    }
+}
+
+/// Must run before GTK starts, while the process is still single-threaded.
+pub fn prefer_x11() {
+    if let Some(backend) = gdk_backend_to_force(std::env::var_os("GDK_BACKEND").as_deref()) {
+        std::env::set_var("GDK_BACKEND", backend);
+    }
+}
+
 static VIDEO_BOUNDS_SENDER: Mutex<Option<gtk::glib::Sender<VideoBounds>>> = Mutex::new(None);
 
 fn disconnect_incompatible_resize_handlers(webview: &gtk::Widget) {
@@ -1308,11 +1327,20 @@ fn rgb_from_rgba(color: [u8; 4]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        checked_speed, load, mount_video_over_web_view, mount_web_view_over_video, rgb_from_rgba,
+        checked_speed, gdk_backend_to_force, load, mount_video_over_web_view, mount_web_view_over_video, rgb_from_rgba,
         state, subtitle_label, NativePlayer,
     };
     use gtk::prelude::*;
+    use std::ffi::OsStr;
     use std::sync::Arc;
+
+    #[test]
+    fn forces_x11_only_when_the_user_has_not_chosen_a_backend() {
+        assert_eq!(gdk_backend_to_force(None), Some("x11"));
+        assert_eq!(gdk_backend_to_force(Some(OsStr::new(""))), Some("x11"));
+        assert_eq!(gdk_backend_to_force(Some(OsStr::new("wayland"))), None);
+        assert_eq!(gdk_backend_to_force(Some(OsStr::new("x11"))), None);
+    }
 
     // Rendering for real needs a libmpv handle and a live OpenGL context, and
     // starting libmpv from a test only to throw it away is a good way to crash
