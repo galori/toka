@@ -1702,7 +1702,16 @@ function Player({
   // surface keeps stale pixels at its old size meanwhile. It stays hidden
   // from the toggle until the window has stopped resizing.
   const nativeSettleTimer = useRef<number | undefined>(undefined);
-  const nativeFullscreenSeen = useRef(false);
+  const nativeFullscreenSeen = useRef(fullscreen);
+  const settleNativeBounds = () => {
+    window.clearTimeout(nativeSettleTimer.current);
+    nativeSettleTimer.current = window.setTimeout(() => {
+      nativeSettleTimer.current = undefined;
+      // Whichever effect is live by then measures; one that has gone is not
+      // asked.
+      refreshNativeBounds.current?.();
+    }, 250);
+  };
   const addonVideoGeneration = useRef(0);
   useLayoutEffect(() => {
     addonVideoGeneration.current += 1;
@@ -2239,6 +2248,15 @@ function Player({
     popoverOpenRef.current = pickingFavorite || pickingQuickTag;
     refreshNativeBounds.current?.();
   }, [pickingFavorite, pickingQuickTag]);
+  // Only a real toggle waits for the window to settle: a player that mounts
+  // already fullscreen has no resize coming. Declared before the effect that
+  // measures, so the wait is in force when it first sends bounds.
+  useEffect(() => {
+    if (nativeFullscreenSeen.current === fullscreen) return;
+    nativeFullscreenSeen.current = fullscreen;
+    settleNativeBounds();
+  }, [fullscreen]);
+  useEffect(() => () => window.clearTimeout(nativeSettleTimer.current), []);
   useEffect(() => {
     // The error view replaces the surface these measurements come from, so the
     // watchers have to go with it: left running, the next resize would measure
@@ -2252,15 +2270,6 @@ function Player({
     // so the playback poll also asks for them — until it finds some, or until
     // the file has clearly had long enough to report that it has none.
     let subtitleLookupsLeft = 20;
-    const settleDelay = 250;
-    const settleThen = () => {
-      window.clearTimeout(nativeSettleTimer.current);
-      nativeSettleTimer.current = window.setTimeout(() => {
-        nativeSettleTimer.current = undefined;
-        // The effect that started the wait may have been replaced since.
-        refreshNativeBounds.current?.();
-      }, settleDelay);
-    };
     const updateBounds = () => {
       const bounds = surface.getBoundingClientRect();
       const controls = playerControls.current?.getBoundingClientRect();
@@ -2298,17 +2307,13 @@ function Player({
           visibleHeight > 0,
       }).catch((reason: unknown) => setError(errorMessage(reason)));
     };
-    if (nativeFullscreenSeen.current !== fullscreen) {
-      nativeFullscreenSeen.current = fullscreen;
-      settleThen();
-    }
     updateBounds();
     refreshNativeBounds.current = updateBounds;
     const observer = new ResizeObserver(updateBounds);
     observer.observe(surface);
     const onWindowResize = () => {
       // Still settling: each resize pushes the reveal back.
-      if (nativeSettleTimer.current !== undefined) settleThen();
+      if (nativeSettleTimer.current !== undefined) settleNativeBounds();
       updateBounds();
     };
     window.addEventListener("resize", onWindowResize);
