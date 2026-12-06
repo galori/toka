@@ -10510,3 +10510,22 @@ test("a native frame step rejected after a newer seek fails nothing", async () =
   expect(await screen.findByLabelText("Playing native.mkv")).toBeVisible();
   expect(screen.queryByText("This video could not be played")).toBeNull();
 });
+
+test("clearing the search returns to the home screen", async () => {
+  invokeMock.mockResolvedValueOnce({
+    query: "clip",
+    page: 1,
+    pageSize: 24,
+    totalResults: 1,
+    totalPages: 1,
+    results: [{ id: "video-1", fileName: "clip.mp4", extension: "mp4" }],
+  });
+  const user = userEvent.setup();
+  const { container } = render(<App />);
+  await user.type(screen.getByRole("searchbox"), "clip{Enter}");
+  await screen.findByRole("button", { name: "Play clip.mp4" });
+  expect(container.querySelector("main.initial")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(screen.getByRole("searchbox")).toHaveValue("");
+  expect(container.querySelector("main.initial")).not.toBeNull();
+});

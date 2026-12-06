@@ -5899,7 +5899,19 @@ export default function App() {
               className="clear-search"
               aria-label="Clear search"
               title="Clear search"
-              onClick={() => setQuery("")}
+              onClick={() => {
+                // Abandon any search in flight and go back to the home screen.
+                requestNumber.current += 1;
+                searchedQuery.current = undefined;
+                launchedResults.current = undefined;
+                setQuery("");
+                setLoading(false);
+                setError(undefined);
+                setPage(undefined);
+                setPlaying(undefined);
+                setAddonSearch(undefined);
+                searchField.current?.focus();
+              }}
             >
               ×
             </button>
