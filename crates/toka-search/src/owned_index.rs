@@ -2662,7 +2662,7 @@ impl OwnedIndex {
                 }
                 let Some(file) = IndexedFile::read(path, metadata) else {
                     progress.read_failures = progress.read_failures.saturating_add(1);
-                        incomplete_dirs.push(directory.clone());
+                    incomplete_dirs.push(directory.clone());
                     progress.touch();
                     on_progress(&progress);
                     continue;
