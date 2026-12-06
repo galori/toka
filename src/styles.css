@@ -859,6 +859,15 @@ button:focus-visible {
   color: oklch(0.68 0.02 60);
   font-size: 11px;
 }
+.addon-menu button {
+  position: relative;
+}
+.addon-menu button .key-hint {
+  position: absolute;
+  top: 9px;
+  right: 10px;
+  margin: 0;
+}
 .addon-error {
   margin: 4px 6px;
   color: #ff9f9f;

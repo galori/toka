@@ -1762,6 +1762,7 @@ function Player({
   // While the menu is open, 1-9 runs the action with that number.
   const runAddonByDigit = (event: {
     key: string;
+    repeat?: boolean;
     ctrlKey: boolean;
     altKey: boolean;
     metaKey: boolean;
@@ -1771,12 +1772,19 @@ function Player({
     if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)
       return false;
     if (!/^[1-9]$/.test(event.key)) return false;
+    if (event.repeat) return true;
     const action = addonMenu.actions[Number(event.key) - 1];
     if (!action) return false;
     event.preventDefault();
     if (!addonBusy) void runSelectedAddon(action.addonId, action.actionId);
     return true;
   };
+  // The window listener is not re-subscribed on every render, so it reads
+  // the latest closure (and busy state) through this ref.
+  const runAddonByDigitRef = useRef(runAddonByDigit);
+  useEffect(() => {
+    runAddonByDigitRef.current = runAddonByDigit;
+  });
   const handleAddonMenuKeyDown = (
     event: ReactKeyboardEvent<HTMLDivElement>,
   ) => {
@@ -3532,7 +3540,7 @@ function Player({
       if (addonOpen) {
         if (event.altKey) return;
         if (event.key === "Escape") run(() => closeAddonMenu(true));
-        else runAddonByDigit(event);
+        else runAddonByDigitRef.current(event);
         return;
       }
       if (pickingFavorite) {
@@ -3838,21 +3846,40 @@ function Player({
               tabIndex={-1}
               onKeyDown={handleAddonMenuKeyDown}
             >
-              {addonMenu.actions.slice(0, 9).map((action, index) => (
-                <ControlButton
-                  shortcut={String(index + 1)}
-                  className="addon-menu-item"
-                  role="menuitem"
-                  key={`${action.addonId}:${action.actionId}`}
-                  disabled={addonBusy}
-                  onClick={() =>
-                    void runSelectedAddon(action.addonId, action.actionId)
-                  }
-                >
-                  <strong>{action.label}</strong>
-                  <span>{action.effects.join(" · ")}</span>
-                </ControlButton>
-              ))}
+              {addonMenu.actions.map((action, index) => {
+                const content = (
+                  <>
+                    <strong>{action.label}</strong>
+                    <span>{action.effects.join(" · ")}</span>
+                  </>
+                );
+                const run = () =>
+                  void runSelectedAddon(action.addonId, action.actionId);
+                const key = `${action.addonId}:${action.actionId}`;
+                // Only the first nine actions have a number key.
+                return index < 9 ? (
+                  <ControlButton
+                    shortcut={String(index + 1)}
+                    className="addon-menu-item"
+                    role="menuitem"
+                    key={key}
+                    disabled={addonBusy}
+                    onClick={run}
+                  >
+                    {content}
+                  </ControlButton>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    key={key}
+                    disabled={addonBusy}
+                    onClick={run}
+                  >
+                    {content}
+                  </button>
+                );
+              })}
               {addonMenu.errors.map((message) => (
                 <p role="alert" className="addon-error" key={message}>
                   {message}

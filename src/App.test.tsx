@@ -8476,6 +8476,13 @@ test("opens the current video's add-ons and runs one from Ctrl+Shift+A", async (
     "1",
   );
   invokeMock.mockClear();
+  fireEvent.keyDown(window, { key: "3" });
+  fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+  fireEvent.keyDown(window, { key: "1", shiftKey: true });
+  expect(invokeMock).not.toHaveBeenCalledWith(
+    "run_addon_action",
+    expect.anything(),
+  );
   fireEvent.keyDown(window, { key: "1" });
   await waitFor(() =>
     expect(invokeMock).toHaveBeenCalledWith("run_addon_action", {
