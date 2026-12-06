@@ -17,6 +17,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   addIndexFolder,
   launchIntent,
+  launchPreview,
   loadNativeVideo,
   nativePlaybackState,
   nativeSubtitleTracks,
@@ -1103,6 +1104,12 @@ const SEARCH_SHORTCUT = "Ctrl+K";
 // free on the search screen: the player never sees it, and the browser's
 // "save page" has nothing to save in an app window.
 const SORT_FIELD_SHORTCUT = "Ctrl+S";
+// Starting a second Toka pauses the one that started it, which has no handle
+// on the player: the player listens for this event instead.
+const PAUSE_FOR_NEW_WINDOW = "toka:pause-for-new-window";
+const NEW_WINDOW_EFFECT = "New Toka window";
+const pauseForNewWindow = () =>
+  window.dispatchEvent(new Event(PAUSE_FOR_NEW_WINDOW));
 const SORT_DIRECTION_SHORTCUT = "Ctrl+Shift+S";
 
 export const THUMBNAIL_SIZE_DEFAULT = 180;
@@ -1112,17 +1119,16 @@ export const THUMBNAIL_SIZE_MIN = 60;
 export const THUMBNAIL_SIZE_MAX = 360;
 export const THUMBNAIL_SIZE_STEP = 20;
 
-// Every result page is a playlist now, so looping has VLC's three states rather
-// than a single on/off. Three states cannot be expressed with `aria-pressed`,
-// so the control names the one it is in and the pointer or the L key cycles.
-type LoopMode = "playlist" | "one" | "off";
+// Every result page is a playlist now, so playback always loops: either the
+// whole list or just the current video. The control names the mode it is in and
+// the pointer or the L key toggles between the two.
+type LoopMode = "playlist" | "one";
 
-const LOOP_MODES: LoopMode[] = ["playlist", "one", "off"];
+const LOOP_MODES: LoopMode[] = ["playlist", "one"];
 
 const LOOP_LABELS: Record<LoopMode, string> = {
-  playlist: "Loop: playlist",
-  one: "Loop: this video",
-  off: "Loop: off",
+  playlist: "Loop: all videos",
+  one: "Loop: current video",
 };
 
 // DOM key names are what `aria-keyshortcuts` wants; these are what a viewer
@@ -1273,7 +1279,10 @@ const HELP_SECTIONS: HelpSection[] = [
       { shortcut: "0 5 1", description: "Mute, half, or full volume" },
       { shortcut: "[ ]", description: "Rotate left or right" },
       { shortcut: "A", description: "Cycle aspect ratio" },
-      { shortcut: "L", description: "Cycle loop mode" },
+      {
+        shortcut: "L",
+        description: "Toggle loop: all videos or current video",
+      },
       { shortcut: "P", description: "Show or hide the playlist" },
       { shortcut: "R", description: "Shuffle the playlist" },
       { shortcut: "D", description: "Change image display duration" },
@@ -1298,7 +1307,11 @@ const HELP_SECTIONS: HelpSection[] = [
         shortcut: "Y",
         description: "Pick a common tag: 1-9 and 0 toggle the ten most used",
       },
-      { shortcut: "Ctrl+Shift+A", description: "Open actions from add-ons" },
+      {
+        shortcut: "Ctrl+Shift+A",
+        description:
+          "Open actions from add-ons; then 1-9 runs the numbered action",
+      },
       {
         shortcut: "F",
         description: "Enter or leave fullscreen",
@@ -1755,6 +1768,32 @@ function Player({
     window.addEventListener("pointerdown", closeOutside);
     return () => window.removeEventListener("pointerdown", closeOutside);
   }, [addonOpen]);
+  // While the menu is open, 1-9 runs the action with that number.
+  const runAddonByDigit = (event: {
+    key: string;
+    repeat?: boolean;
+    ctrlKey: boolean;
+    altKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+    preventDefault: () => void;
+  }) => {
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)
+      return false;
+    if (!/^[1-9]$/.test(event.key)) return false;
+    if (event.repeat) return true;
+    const action = addonMenu.actions[Number(event.key) - 1];
+    if (!action) return false;
+    event.preventDefault();
+    if (!addonBusy) void runSelectedAddon(action.addonId, action.actionId);
+    return true;
+  };
+  // The window listener is not re-subscribed on every render, so it reads
+  // the latest closure (and busy state) through this ref.
+  const runAddonByDigitRef = useRef(runAddonByDigit);
+  useEffect(() => {
+    runAddonByDigitRef.current = runAddonByDigit;
+  });
   const handleAddonMenuKeyDown = (
     event: ReactKeyboardEvent<HTMLDivElement>,
   ) => {
@@ -1766,6 +1805,7 @@ function Player({
       closeAddonMenu(true);
       return;
     }
+    if (runAddonByDigit(event)) return;
     const actions = Array.from(
       event.currentTarget.querySelectorAll<HTMLButtonElement>(
         '[role="menuitem"]:not(:disabled)',
@@ -1822,8 +1862,16 @@ function Player({
     const generation = addonVideoGeneration.current;
     setAddonBusy(true);
     setAddonError(undefined);
+    const opensWindow = addonMenu.actions.some(
+      (action) =>
+        action.addonId === addonId &&
+        action.actionId === actionId &&
+        action.effects.includes(NEW_WINDOW_EFFECT),
+    );
     try {
       await runAddonAction(resultId, addonId, actionId);
+      // Only once the window really started: a failure leaves playback alone.
+      if (opensWindow) pauseForNewWindow();
       if (addonVideoGeneration.current !== generation) return;
       setAddonOpen(false);
       focusPlayerShell();
@@ -1855,6 +1903,7 @@ function Player({
     setFolderError(undefined);
     try {
       await openFolderInNewWindow(video.id);
+      pauseForNewWindow();
     } catch (reason) {
       setFolderError(errorMessage(reason));
     }
@@ -1884,6 +1933,7 @@ function Player({
     setParentFolderError(undefined);
     try {
       await openParentFolderInNewWindow(requested);
+      pauseForNewWindow();
     } catch (reason) {
       if (parentFolderVideo.current === requested)
         setParentFolderError(errorMessage(reason));
@@ -2122,8 +2172,12 @@ function Player({
             await setNativeSpeed(chosenSpeed.current);
           if (chosenVolume.current !== 100)
             await setNativeVolume(chosenVolume.current);
-          await setNativePaused(false);
-          if (active) setPlayingBack(true);
+          // A pause asked for while this loaded stands: start paused.
+          if (pausedByViewer.current) await setNativePaused(true);
+          else {
+            await setNativePaused(false);
+            if (active) setPlayingBack(true);
+          }
         }
         // A tag refresh that started after this effect owns the path now —
         // typically a folder tag that answered while its video was still
@@ -2373,6 +2427,22 @@ function Player({
 
   // A click on the picture does what the play button does, as in most players.
   const togglePlayback = () => (playingBack ? pause() : play());
+  // Another Toka is about to take the viewer's attention: stop this one.
+  const pauseIfPlayingRef = useRef(() => {});
+  useEffect(() => {
+    pauseIfPlayingRef.current = () => {
+      if (isImage) {
+        if (slideshowPlaying) setSlideshowPlaying(false);
+      } else if (playingBack) pause();
+      // Still loading: remember the pause so playback starts paused.
+      else pausedByViewer.current = true;
+    };
+  });
+  useEffect(() => {
+    const onPause = () => pauseIfPlayingRef.current();
+    window.addEventListener(PAUSE_FOR_NEW_WINDOW, onPause);
+    return () => window.removeEventListener(PAUSE_FOR_NEW_WINDOW, onPause);
+  }, []);
   // Linux paints the picture in a native surface above the page, where a
   // click can stop before it reaches the player. The backend forwards that
   // click as an event so it still runs the toggle above.
@@ -2637,14 +2707,6 @@ function Player({
     }
     if (loop === "one") {
       restart();
-      return;
-    }
-    // "Off" means play the video the viewer is on and stop there, so it does
-    // not move on to the next entry even in the middle of a playlist. The stop
-    // reads as a pause to anything that would otherwise resume playback — a
-    // retag landing after it must not start the video again on its own.
-    if (loop === "off") {
-      pausedByViewer.current = true;
       return;
     }
     const next = index < playlist.length - 1 ? index + 1 : 0;
@@ -2956,7 +3018,6 @@ function Player({
       );
       setCurrentTime(imageElapsed.current);
       if (imageElapsed.current < imageDurationSeconds) return;
-      if (loop === "off" && index === playlist.length - 1) return;
       if (playlist.length <= 1 && loop === "one") {
         imageElapsed.current = 0;
         setCurrentTime(0);
@@ -2969,7 +3030,6 @@ function Player({
         return;
       }
       setIndex((current) => {
-        if (loop === "off" && current === playlist.length - 1) return current;
         return (current + 1) % playlist.length;
       });
     }, IMAGE_PROGRESS_TICK);
@@ -3509,6 +3569,7 @@ function Player({
       if (addonOpen) {
         if (event.altKey) return;
         if (event.key === "Escape") run(() => closeAddonMenu(true));
+        else runAddonByDigitRef.current(event);
         return;
       }
       if (pickingFavorite) {
@@ -3814,20 +3875,40 @@ function Player({
               tabIndex={-1}
               onKeyDown={handleAddonMenuKeyDown}
             >
-              {addonMenu.actions.map((action) => (
-                <button
-                  type="button"
-                  role="menuitem"
-                  key={`${action.addonId}:${action.actionId}`}
-                  disabled={addonBusy}
-                  onClick={() =>
-                    void runSelectedAddon(action.addonId, action.actionId)
-                  }
-                >
-                  <strong>{action.label}</strong>
-                  <span>{action.effects.join(" · ")}</span>
-                </button>
-              ))}
+              {addonMenu.actions.map((action, index) => {
+                const content = (
+                  <>
+                    <strong>{action.label}</strong>
+                    <span>{action.effects.join(" · ")}</span>
+                  </>
+                );
+                const run = () =>
+                  void runSelectedAddon(action.addonId, action.actionId);
+                const key = `${action.addonId}:${action.actionId}`;
+                // Only the first nine actions have a number key.
+                return index < 9 ? (
+                  <ControlButton
+                    shortcut={String(index + 1)}
+                    className="addon-menu-item"
+                    role="menuitem"
+                    key={key}
+                    disabled={addonBusy}
+                    onClick={run}
+                  >
+                    {content}
+                  </ControlButton>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    key={key}
+                    disabled={addonBusy}
+                    onClick={run}
+                  >
+                    {content}
+                  </button>
+                );
+              })}
               {addonMenu.errors.map((message) => (
                 <p role="alert" className="addon-error" key={message}>
                   {message}
@@ -4448,11 +4529,7 @@ function Player({
               </ControlButton>
               <ControlButton
                 shortcut="L"
-                className={
-                  loop === "off"
-                    ? "transport-button loop-button"
-                    : "transport-button loop-button on"
-                }
+                className="transport-button loop-button on"
                 onClick={cycleLoop}
                 aria-label={LOOP_LABELS[loop]}
               >
@@ -4679,6 +4756,10 @@ export default function App() {
     if (taggingAll) tagAllField.current?.focus();
   }, [taggingAll]);
   const requestNumber = useRef(0);
+  // Set once the viewer edits the query or its controls, so a late launch
+  // preview does not overwrite what they chose.
+  const viewerEdited = useRef(false);
+  const previewShown = useRef(false);
   const indexRefreshCheckRevision = useRef<number | undefined>(undefined);
   const [indexRefreshAvailable, setIndexRefreshAvailable] = useState(false);
   // State, not a ref: the results list unmounts for as long as a video plays,
@@ -4902,6 +4983,7 @@ export default function App() {
     setError(undefined);
     try {
       await openNewWindow();
+      pauseForNewWindow();
     } catch (reason) {
       setError(errorMessage(reason));
     }
@@ -4931,6 +5013,7 @@ export default function App() {
 
   const toggleField = (field: keyof SearchFields) => {
     if (onlySearchedField(field)) return;
+    viewerEdited.current = true;
     setFields((current) => ({ ...current, [field]: !current[field] }));
   };
 
@@ -5217,12 +5300,15 @@ export default function App() {
         return;
       if (event.key === "1") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("videos");
       } else if (event.key === "2") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("images");
       } else if (event.key === "3") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("both");
       }
     };
@@ -5308,6 +5394,25 @@ export default function App() {
   // result list, ready to browse, without inventing a second search path.
   useEffect(() => {
     let cancelled = false;
+    // Fill the search field before the search finishes, so the viewer sees at
+    // once that the launch worked. A search typed meanwhile wins.
+    void launchPreview()
+      .then((preview) => {
+        if (
+          cancelled ||
+          !preview ||
+          requestNumber.current ||
+          viewerEdited.current
+        )
+          return;
+        setQuery(preview.query);
+        previewShown.current = true;
+        if (preview.addonSearch) {
+          setFields(preview.addonSearch.fields);
+          setMediaType(preview.addonSearch.mediaType);
+        }
+      })
+      .catch(() => {});
     void Promise.allSettled([
       launchIntent(),
       indexState(),
@@ -5340,7 +5445,16 @@ export default function App() {
       }
       // A viewer who got a search in first has asked for something newer than
       // the command line did, and keeps it.
-      if (!launchedPage?.results.length || requestNumber.current) return;
+      if (!launchedPage?.results.length || requestNumber.current) {
+        // The launch gave nothing to show, so the preview would name a search
+        // that never ran: take it back, unless the viewer has taken over.
+        if (previewShown.current && !viewerEdited.current) {
+          setQuery("");
+          setFields(DEFAULT_SEARCH_FIELDS);
+          setMediaType(DEFAULT_MEDIA_TYPE);
+        }
+        return;
+      }
       setPage(launchedPage);
       if (launched?.addonSearch) {
         searchedQuery.current = launched.addonSearch.query;
@@ -5884,7 +5998,10 @@ export default function App() {
             id="video-search"
             type="search"
             value={query}
-            onChange={(event) => setQuery(event.currentTarget.value)}
+            onChange={(event) => {
+              viewerEdited.current = true;
+              setQuery(event.currentTarget.value);
+            }}
             placeholder="Search videos…"
             autoComplete="off"
             aria-keyshortcuts={SEARCH_SHORTCUT}
@@ -5903,6 +6020,7 @@ export default function App() {
               title="Clear search"
               onClick={() => {
                 // Abandon any search in flight and go back to the home screen.
+                viewerEdited.current = true;
                 requestNumber.current += 1;
                 searchedQuery.current = undefined;
                 launchedResults.current = undefined;
@@ -5952,7 +6070,10 @@ export default function App() {
               className="scope-toggle"
               aria-label={media.label}
               aria-pressed={mediaType === media.value}
-              onClick={() => setMediaType(media.value)}
+              onClick={() => {
+                viewerEdited.current = true;
+                setMediaType(media.value);
+              }}
             >
               <Label>{media.label}</Label>
             </ControlButton>

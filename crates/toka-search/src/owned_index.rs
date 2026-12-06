@@ -2095,6 +2095,8 @@ impl OwnedIndex {
                 "SELECT DISTINCT files.path
                  FROM files
                  JOIN root_files ON root_files.file_id = files.id
+                 JOIN roots ON roots.id = root_files.root_id
+                 WHERE roots.state != 'offline'
                  ORDER BY files.path",
             )?;
             let rows = statement.query_map([], |row| Ok(path_from_bytes(row.get(0)?)))?;
@@ -2113,7 +2115,9 @@ impl OwnedIndex {
              FROM search_docs
              JOIN files ON files.id = search_docs.rowid
              JOIN root_files ON root_files.file_id = files.id
+             JOIN roots ON roots.id = root_files.root_id
              WHERE search_docs MATCH ?1
+               AND roots.state != 'offline'
              ORDER BY files.path",
         )?;
         let rows = statement.query_map([match_query], |row| Ok(path_from_bytes(row.get(0)?)))?;
@@ -7196,6 +7200,41 @@ mod tests {
         index.scan_root("root", &root, |_| {}).unwrap();
 
         assert!(index.durations_for(&[one]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_candidates_skip_files_under_offline_roots() {
+        let directory = tempdir().unwrap();
+        let online = directory.path().join("online");
+        let offline = directory.path().join("offline");
+        std::fs::create_dir(&online).unwrap();
+        std::fs::create_dir(&offline).unwrap();
+        let online = online.canonicalize().unwrap();
+        let offline = offline.canonicalize().unwrap();
+        let here = online.join("clip.mp4");
+        let gone = offline.join("clip-gone.mp4");
+        std::fs::write(&here, b"video").unwrap();
+        std::fs::write(&gone, b"video").unwrap();
+        let mut index = OwnedIndex::open(&directory.path().join("index.sqlite3")).unwrap();
+        index.insert_root("online", &online).unwrap();
+        index.insert_root("offline", &offline).unwrap();
+        index.scan_root("online", &online, |_| {}).unwrap();
+        index.scan_root("offline", &offline, |_| {}).unwrap();
+        index.set_root_state("offline", "offline").unwrap();
+
+        // Both the full-text path and the widened path hide the drive.
+        assert_eq!(
+            index.search_candidates(&["clip".into()]).unwrap(),
+            vec![here.clone()]
+        );
+        assert_eq!(
+            index.search_candidates(&["*".into()]).unwrap(),
+            vec![here.clone()]
+        );
+
+        // The files stay indexed: they return when the drive does.
+        index.set_root_state("offline", "ready").unwrap();
+        assert_eq!(index.search_candidates(&["*".into()]).unwrap().len(), 2);
     }
 
     #[test]

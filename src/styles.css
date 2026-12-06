@@ -859,6 +859,15 @@ button:focus-visible {
   color: oklch(0.68 0.02 60);
   font-size: 11px;
 }
+.addon-menu button {
+  position: relative;
+}
+.addon-menu button .key-hint {
+  position: absolute;
+  top: 9px;
+  right: 10px;
+  margin: 0;
+}
 .addon-error {
   margin: 4px 6px;
   color: #ff9f9f;
@@ -1225,9 +1234,8 @@ button:focus-visible {
   fill: currentColor;
   stroke: none;
 }
-/* Loop has three states, so it cannot say which one it is in with
-   `aria-pressed`; the two that are on carry the accent colour, and the "1"
-   inside the icon is what separates repeating one video from the whole list. */
+/* Loop is always on, so it always carries the accent colour; the dot inside
+   the icon is what separates repeating one video from the whole list. */
 .player-controls .loop-button.on {
   color: oklch(0.68 0.19 38);
 }
