@@ -28,7 +28,10 @@ test("logs a player key that no shortcut used, by name only", () => {
   install();
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "l" }));
   const entries = flushed();
-  expect(entries).toContainEqual(["key-unused", expect.stringContaining("l")]);
+  expect(entries).toContainEqual([
+    "key-unused",
+    expect.stringContaining("key=letter"),
+  ]);
 });
 
 test("does not log a key that a shortcut handled", () => {
@@ -59,4 +62,16 @@ test("logs focus changes", () => {
 test("sends nothing when nothing happened", () => {
   install();
   expect(flushed()).toEqual([]);
+});
+
+test("reports a letter key only as a class and skips auto-repeat", () => {
+  install();
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "q" }));
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "q", repeat: true }),
+  );
+  const unused = flushed().filter(([kind]) => kind === "key-unused");
+  expect(unused).toHaveLength(1);
+  expect(unused[0][1]).toContain("key=letter");
+  expect(unused[0][1]).not.toContain("key=q");
 });

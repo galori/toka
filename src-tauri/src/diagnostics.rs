@@ -143,6 +143,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_removes_the_folder_that_holds_the_diagnostics_log() {
+        let folder = log_path().parent().unwrap().to_path_buf();
+        assert!(toka_search::search_log::reset_paths()
+            .iter()
+            .any(|target| target.recursive && target.path == folder));
+    }
+
+    #[test]
     fn lines_are_single_line_and_bounded() {
         let line = format_line(1.5, 7, "web.key\nx", &"a\nb".repeat(500));
         assert_eq!(line.matches('\n').count(), 1);

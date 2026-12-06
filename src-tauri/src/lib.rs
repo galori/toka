@@ -1,6 +1,6 @@
 mod addons;
-mod diagnostics;
 mod cli;
+mod diagnostics;
 mod external_players;
 mod launch;
 #[cfg(target_os = "linux")]
@@ -124,7 +124,7 @@ fn index_error(message: String) -> CommandError {
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "e2e")))]
 #[tauri::command(async)]
 fn index_state() -> Result<OwnedIndexState, CommandError> {
-    diagnostics::timed("index_state", || ts_client::index_state()).map_err(index_error)
+    diagnostics::timed("index_state", ts_client::index_state).map_err(index_error)
 }
 
 // Integration builds search through a fixture `ts` rather than a
@@ -1074,6 +1074,7 @@ fn add_tags_to_videos(
     engine: State<'_, Arc<SearchEngine>>,
 ) -> BulkTagUpdate {
     let _guard = file_mutation();
+    let _timing = diagnostics::Timing::start("add_tags_to_videos");
     tag_videos(
         &result_ids,
         &tags,
@@ -1802,6 +1803,7 @@ pub fn run() {
 static FILE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn file_mutation() -> std::sync::MutexGuard<'static, ()> {
+    let _waiting = diagnostics::Timing::start("file_mutation_wait");
     FILE_MUTATION
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

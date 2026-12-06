@@ -5379,9 +5379,10 @@ export default function App() {
     };
   }, []);
 
-  // Each read starts helper processes and walks the index, so it runs only
-  // while the results or setup screen is showing, quickly while folders are
-  // being scanned and slowly otherwise, and never two at once.
+  // Each read starts helper processes and walks the index, so it pauses
+  // while a video plays, quickly while folders are
+  // being scanned and slowly otherwise, and never two at once. A folder added
+  // from the command line is noticed within one idle interval.
   const indexSupported = managedIndex?.supported === true;
   const indexBusy = indexIsActive(managedIndex);
   const indexPollInFlight = useRef(false);
