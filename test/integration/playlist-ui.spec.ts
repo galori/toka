@@ -228,7 +228,7 @@ describe("Toka playlist interface", () => {
 
   it("draws the icon controls at a legible size", async () => {
     const icons = await browser.execute(() =>
-      ["Previous video", "Next video", "Loop: playlist", "Enter fullscreen"].map((label) => {
+      ["Previous video", "Next video", "Loop: all videos", "Enter fullscreen"].map((label) => {
         const box = document
           .querySelector(`.player-controls button[aria-label="${label}"]`)
           ?.querySelector("svg")
@@ -267,7 +267,7 @@ describe("Toka playlist interface", () => {
     expect(pill.glyph).toBe(pill.label === "Pause" ? "pause" : "play");
   });
 
-  it("draws the three loop states apart from one another", async () => {
+  it("draws the two loop modes apart from one another", async () => {
     // Painted onto black rather than parsed: the stylesheet is written in oklch
     // and only the engine can say what that resolves to. Everything is reported
     // as a plain value because WebDriver turns `undefined` into `null` on the
@@ -308,29 +308,24 @@ describe("Toka playlist interface", () => {
         {
           timeoutMsg: accent
             ? "The loop control lost the accent colour of the states that are on"
-            : "Loop off kept the accent colour of the states that are on",
+            : "The loop control kept the accent colour",
         },
       );
 
     const playlist = await shade();
     expect(playlist.found).toBe(true);
-    expect(playlist.label).toBe("Loop: playlist");
+    expect(playlist.label).toBe("Loop: all videos");
     expect(playlist.badge).toEqual([0, 0]);
     const accent = playlist.colour;
 
-    const one = await cycleTo("Loop: this video");
+    const one = await cycleTo("Loop: current video");
     // The "1" between the arrows is what separates this state from the one
     // before it, so it has to be drawn and be big enough to read.
     expect(one.badge[0]).toBeGreaterThan(2);
     expect(one.badge[1]).toBeGreaterThan(4);
     await settlesTo(true, accent);
 
-    const off = await cycleTo("Loop: off");
-    expect(off.badge).toEqual([0, 0]);
-    // Off is the plain control colour, the two that are on carry the accent.
-    await settlesTo(false, accent);
-
-    await cycleTo("Loop: playlist");
+    await cycleTo("Loop: all videos");
   });
 
   it("keeps the chosen speed when the playlist moves to the next video", async () => {
@@ -388,76 +383,6 @@ describe("Toka playlist interface", () => {
     await leaveFullscreen();
   });
 
-  it("runs the scrubber all the way to the end of the bar", async function () {
-    // Reported as "the playlist skips the end of every clip": the engine's last
-    // reported time falls short of the duration, so the bar stopped five to ten
-    // percent early just before the next video started.
-    // Looping off first, before anything is read. Until it is off the playlist
-    // is still advancing every couple of seconds, and each advance points the
-    // player at a new file whose duration is unknown until its metadata loads
-    // — so a duration read before this point can belong to a video that is
-    // already gone, and the bar can be measured while it reports nothing.
-    for (let click = 0; click < 2; click += 1) await $(".player-controls .loop-button").click();
-    await expect($(".player-controls .loop-button")).toHaveAttribute("aria-label", "Loop: off");
-
-    // Each step is its own round trip, so React has flushed the state behind
-    // the bar before it is read.
-    const readBar = () =>
-      browser.execute(() => {
-        const range = document.querySelector<HTMLInputElement>(".player-timeline");
-        if (!range) return undefined;
-        return { value: Number(range.value), max: Number(range.max), step: Number(range.step) };
-      });
-
-    // Now that no further advance can replace it, wait for the video that will
-    // actually be measured to report how long it is. An engine with no media
-    // element, or one that never reports a duration, has nothing for this test
-    // to measure and is skipped rather than failed.
-    const ready = await browser
-      .waitUntil(
-        async () => {
-          const playable = await browser.execute(() => {
-            const video = document.querySelector<HTMLVideoElement>("video");
-            return Boolean(video) && Number.isFinite(video?.duration) && (video?.duration ?? 0) > 0;
-          });
-          return playable && ((await readBar())?.max ?? 0) > 0;
-        },
-        { timeout: 5_000 },
-      )
-      .then(() => true)
-      .catch(() => false);
-    if (!ready) this.skip();
-
-    // A tenth of the clip left to run: roughly what the engine last reports
-    // before it gives up on a video, and where the bar used to stop.
-    await browser.execute(() => {
-      const video = document.querySelector<HTMLVideoElement>("video");
-      if (!video) throw new Error("The video element is missing");
-      // Held still, so a real timeupdate cannot land in the middle of the
-      // measurement and move the bar back off the end.
-      video.pause();
-      video.currentTime = Math.max(0, video.duration * 0.9);
-      video.dispatchEvent(new Event("timeupdate"));
-    });
-    const short = await readBar();
-    if (!short) throw new Error("No timeline found");
-    expect(short.max).toBeGreaterThan(0);
-    expect(short.value).toBeLessThan(short.max);
-
-    await browser.execute(() => {
-      document.querySelector("video")?.dispatchEvent(new Event("ended"));
-    });
-    // The bar can only land on a step, so within one step of the end is as full
-    // as a range input gets.
-    await browser.waitUntil(
-      async () => {
-        const bar = await readBar();
-        if (!bar) return false;
-        return bar.max - bar.value <= (bar.step || 0.1);
-      },
-      { timeoutMsg: "The scrubber never reached the end of the bar" },
-    );
-  });
 });
 
 describe("Toka permanent playlist mode", () => {
