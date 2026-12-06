@@ -434,6 +434,25 @@ test("fills the search field from the launch before its results arrive", async (
   expect(await screen.findByDisplayValue("@sometiktoker")).toBeVisible();
 });
 
+test("a late launch preview does not overwrite what the viewer typed", async () => {
+  let resolvePreview: (value: { query: string }) => void = () => {};
+  launchPreviewMock.mockReturnValue(
+    new Promise((resolve) => {
+      resolvePreview = resolve;
+    }),
+  );
+  launchIntentMock.mockReturnValue(new Promise(() => {}));
+  const user = userEvent.setup();
+  render(<App />);
+
+  await user.type(screen.getByRole("searchbox"), "mine");
+  await user.clear(screen.getByRole("searchbox"));
+  resolvePreview({ query: "@sometiktoker" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  expect(screen.getByRole("searchbox")).toHaveValue("");
+});
+
 test("pauses the playing video when Ctrl+Shift+N opens a new window", async () => {
   invokeMock
     .mockResolvedValueOnce({

@@ -2140,8 +2140,12 @@ function Player({
             await setNativeSpeed(chosenSpeed.current);
           if (chosenVolume.current !== 100)
             await setNativeVolume(chosenVolume.current);
-          await setNativePaused(false);
-          if (active) setPlayingBack(true);
+          // A pause asked for while this loaded stands: start paused.
+          if (pausedByViewer.current) await setNativePaused(true);
+          else {
+            await setNativePaused(false);
+            if (active) setPlayingBack(true);
+          }
         }
         // A tag refresh that started after this effect owns the path now —
         // typically a folder tag that answered while its video was still
@@ -2395,7 +2399,11 @@ function Player({
   const pauseIfPlayingRef = useRef(() => {});
   useEffect(() => {
     pauseIfPlayingRef.current = () => {
-      if (playingBack) pause();
+      if (isImage) {
+        if (slideshowPlaying) setSlideshowPlaying(false);
+      } else if (playingBack) pause();
+      // Still loading: remember the pause so playback starts paused.
+      else pausedByViewer.current = true;
     };
   });
   useEffect(() => {
@@ -4709,6 +4717,9 @@ export default function App() {
     if (taggingAll) tagAllField.current?.focus();
   }, [taggingAll]);
   const requestNumber = useRef(0);
+  // Set once the viewer edits the query or its controls, so a late launch
+  // preview does not overwrite what they chose.
+  const viewerEdited = useRef(false);
   const indexRefreshCheckRevision = useRef<number | undefined>(undefined);
   const [indexRefreshAvailable, setIndexRefreshAvailable] = useState(false);
   // State, not a ref: the results list unmounts for as long as a video plays,
@@ -4960,6 +4971,7 @@ export default function App() {
 
   const toggleField = (field: keyof SearchFields) => {
     if (onlySearchedField(field)) return;
+    viewerEdited.current = true;
     setFields((current) => ({ ...current, [field]: !current[field] }));
   };
 
@@ -5246,12 +5258,15 @@ export default function App() {
         return;
       if (event.key === "1") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("videos");
       } else if (event.key === "2") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("images");
       } else if (event.key === "3") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("both");
       }
     };
@@ -5341,8 +5356,14 @@ export default function App() {
     // once that the launch worked. A search typed meanwhile wins.
     void launchPreview()
       .then((preview) => {
-        if (cancelled || !preview || requestNumber.current) return;
-        setQuery((current) => current || preview.query);
+        if (
+          cancelled ||
+          !preview ||
+          requestNumber.current ||
+          viewerEdited.current
+        )
+          return;
+        setQuery(preview.query);
         if (preview.addonSearch) {
           setFields(preview.addonSearch.fields);
           setMediaType(preview.addonSearch.mediaType);
@@ -5925,7 +5946,10 @@ export default function App() {
             id="video-search"
             type="search"
             value={query}
-            onChange={(event) => setQuery(event.currentTarget.value)}
+            onChange={(event) => {
+              viewerEdited.current = true;
+              setQuery(event.currentTarget.value);
+            }}
             placeholder="Search videos…"
             autoComplete="off"
             aria-keyshortcuts={SEARCH_SHORTCUT}
@@ -5942,7 +5966,10 @@ export default function App() {
               className="clear-search"
               aria-label="Clear search"
               title="Clear search"
-              onClick={() => setQuery("")}
+              onClick={() => {
+                viewerEdited.current = true;
+                setQuery("");
+              }}
             >
               ×
             </button>
@@ -5981,7 +6008,10 @@ export default function App() {
               className="scope-toggle"
               aria-label={media.label}
               aria-pressed={mediaType === media.value}
-              onClick={() => setMediaType(media.value)}
+              onClick={() => {
+                viewerEdited.current = true;
+                setMediaType(media.value);
+              }}
             >
               <Label>{media.label}</Label>
             </ControlButton>
