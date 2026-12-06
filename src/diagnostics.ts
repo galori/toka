@@ -23,6 +23,16 @@ function inTextField(target: EventTarget | null): boolean {
   );
 }
 
+// Toka goes fullscreen through the window, not the document, so the page is
+// asked whether its window covers the screen as well.
+function fullscreenState(): string {
+  const document_ = Boolean(document.fullscreenElement);
+  const window_ =
+    window.innerWidth >= window.screen.width &&
+    window.innerHeight >= window.screen.height;
+  return `fullscreen=${document_ || window_}`;
+}
+
 function describeFocus(): string {
   const active = document.activeElement;
   const element =
@@ -31,9 +41,7 @@ function describeFocus(): string {
           active.className ? `.${String(active.className).split(" ")[0]}` : ""
         }`
       : "none";
-  return `hasFocus=${document.hasFocus()} active=${element} fullscreen=${
-    document.fullscreenElement !== null
-  }`;
+  return `hasFocus=${document.hasFocus()} active=${element} ${fullscreenState()}`;
 }
 
 // Letters, digits and symbols are reported as a class: a stray typing session
@@ -101,6 +109,15 @@ export function installDiagnostics(send: Send): () => void {
     return [name, listener] as const;
   });
   const onFullscreen = () => add("fullscreenchange", describeFocus());
+  // Window fullscreen shows up only as a resize.
+  let wasFullscreen = fullscreenState();
+  const onResize = () => {
+    const now = fullscreenState();
+    if (now === wasFullscreen) return;
+    wasFullscreen = now;
+    add("fullscreenchange", describeFocus());
+  };
+  window.addEventListener("resize", onResize);
   const onVisibility = () => {
     expected = performance.now() + DRIFT_CHECK_MS;
     add("visibility", document.visibilityState);
@@ -118,6 +135,7 @@ export function installDiagnostics(send: Send): () => void {
     window.removeEventListener("keydown", onKeyBubble);
     for (const [name, listener] of focusEvents)
       window.removeEventListener(name, listener);
+    window.removeEventListener("resize", onResize);
     document.removeEventListener("fullscreenchange", onFullscreen);
     document.removeEventListener("visibilitychange", onVisibility);
   };

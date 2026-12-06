@@ -5386,6 +5386,9 @@ export default function App() {
   const indexSupported = managedIndex?.supported === true;
   const indexBusy = indexIsActive(managedIndex);
   const indexPollInFlight = useRef(false);
+  // Bumped by every folder change, so a poll that started before the change
+  // cannot overwrite the newer state with its older answer.
+  const indexGeneration = useRef(0);
   const indexPollPaused = useRef(false);
   useEffect(() => {
     if (!indexSupported) return;
@@ -5396,12 +5399,14 @@ export default function App() {
     const poll = () => {
       if (indexPollInFlight.current) return;
       indexPollInFlight.current = true;
+      const generation = indexGeneration.current;
       void indexState()
-        .then((next) =>
+        .then((next) => {
+          if (generation !== indexGeneration.current) return;
           setManagedIndex((current) =>
             JSON.stringify(current) === JSON.stringify(next) ? current : next,
-          ),
-        )
+          );
+        })
         .catch(() => {})
         .finally(() => {
           indexPollInFlight.current = false;
@@ -5439,7 +5444,11 @@ export default function App() {
     setFolderError(undefined);
     try {
       const path = await open({ directory: true, multiple: false });
-      if (typeof path === "string") setManagedIndex(await addIndexFolder(path));
+      if (typeof path === "string") {
+        indexGeneration.current += 1;
+        setManagedIndex(await addIndexFolder(path));
+        indexGeneration.current += 1;
+      }
     } catch (reason) {
       setFolderError(errorMessage(reason));
     }
@@ -5448,7 +5457,9 @@ export default function App() {
   const forgetIndexFolder = async (id: string) => {
     setFolderError(undefined);
     try {
+      indexGeneration.current += 1;
       setManagedIndex(await removeIndexFolder(id));
+      indexGeneration.current += 1;
     } catch (reason) {
       setFolderError(errorMessage(reason));
     }

@@ -75,3 +75,16 @@ test("reports a letter key only as a class and skips auto-repeat", () => {
   expect(unused[0][1]).toContain("key=letter");
   expect(unused[0][1]).not.toContain("key=q");
 });
+
+test("logs window fullscreen, which only shows up as a resize", () => {
+  vi.stubGlobal("screen", { width: 1920, height: 1080 });
+  Object.assign(window, { innerWidth: 1000, innerHeight: 700 });
+  install();
+  Object.assign(window, { innerWidth: 1920, innerHeight: 1080 });
+  window.dispatchEvent(new Event("resize"));
+  expect(flushed()).toContainEqual([
+    "fullscreenchange",
+    expect.stringContaining("fullscreen=true"),
+  ]);
+  vi.unstubAllGlobals();
+});

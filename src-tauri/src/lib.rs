@@ -122,9 +122,12 @@ fn index_error(message: String) -> CommandError {
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "e2e")))]
-#[tauri::command(async)]
-fn index_state() -> Result<OwnedIndexState, CommandError> {
-    diagnostics::timed("index_state", ts_client::index_state).map_err(index_error)
+#[tauri::command]
+async fn index_state() -> Result<OwnedIndexState, CommandError> {
+    blocking(|| diagnostics::timed("index_state", ts_client::index_state))
+        .await
+        .map_err(background_error)?
+        .map_err(index_error)
 }
 
 // Integration builds search through a fixture `ts` rather than a
@@ -172,18 +175,30 @@ fn index_state() -> UnsupportedIndexState {
     any(target_os = "linux", target_os = "macos"),
     any(not(feature = "e2e"), feature = "native-e2e")
 ))]
-#[tauri::command(async)]
-fn add_index_folder(path: String) -> Result<OwnedIndexState, CommandError> {
-    ts_client::folders_add(Path::new(&path)).map_err(index_error)
+#[tauri::command]
+async fn add_index_folder(path: String) -> Result<OwnedIndexState, CommandError> {
+    blocking(move || {
+        let _one_at_a_time = index_folder_mutation();
+        ts_client::folders_add(Path::new(&path))
+    })
+    .await
+    .map_err(background_error)?
+    .map_err(index_error)
 }
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(not(feature = "e2e"), feature = "native-e2e")
 ))]
-#[tauri::command(async)]
-fn remove_index_folder(id: String) -> Result<OwnedIndexState, CommandError> {
-    ts_client::folders_remove_by_id(&id).map_err(index_error)
+#[tauri::command]
+async fn remove_index_folder(id: String) -> Result<OwnedIndexState, CommandError> {
+    blocking(move || {
+        let _one_at_a_time = index_folder_mutation();
+        ts_client::folders_remove_by_id(&id)
+    })
+    .await
+    .map_err(background_error)?
+    .map_err(index_error)
 }
 
 impl From<SearchError> for CommandError {
@@ -936,14 +951,31 @@ fn start_toka(folder: Option<&std::path::Path>) -> Result<(), CommandError> {
     Ok(())
 }
 
-#[tauri::command(async)]
-fn delete_video(
+#[tauri::command]
+async fn delete_video(
     result_id: String,
+    app: tauri::AppHandle,
     engine: State<'_, Arc<SearchEngine>>,
-    deleted: State<'_, Mutex<Option<DeletedVideo>>>,
+) -> Result<(), CommandError> {
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        delete_video_now(
+            &result_id,
+            &engine,
+            &app.state::<Mutex<Option<DeletedVideo>>>(),
+        )
+    })
+    .await
+    .map_err(background_error)?
+}
+
+fn delete_video_now(
+    result_id: &str,
+    engine: &SearchEngine,
+    deleted: &Mutex<Option<DeletedVideo>>,
 ) -> Result<(), CommandError> {
     let _guard = file_mutation();
-    let path = engine.video_path(&result_id).map_err(CommandError::from)?;
+    let path = engine.video_path(result_id).map_err(CommandError::from)?;
     let trash_name = move_to_trash(&path)?;
     ts_client::sync_path_best_effort(&path);
     *deleted.lock().unwrap() = trash_name.map(|trash_name| DeletedVideo {
@@ -983,8 +1015,14 @@ fn restore_from_trash(item: &DeletedVideo) -> std::io::Result<bool> {
     Ok(moved)
 }
 
-#[tauri::command(async)]
-fn undo_delete(deleted: State<'_, Mutex<Option<DeletedVideo>>>) -> Result<(), CommandError> {
+#[tauri::command]
+async fn undo_delete(app: tauri::AppHandle) -> Result<(), CommandError> {
+    blocking(move || undo_delete_now(&app.state::<Mutex<Option<DeletedVideo>>>()))
+        .await
+        .map_err(background_error)?
+}
+
+fn undo_delete_now(deleted: &Mutex<Option<DeletedVideo>>) -> Result<(), CommandError> {
     let _guard = file_mutation();
     let item = deleted.lock().unwrap().take().ok_or_else(|| CommandError {
         kind: "Delete",
@@ -1016,71 +1054,91 @@ fn undo_delete(deleted: State<'_, Mutex<Option<DeletedVideo>>>) -> Result<(), Co
     }
 }
 
-#[tauri::command(async)]
-fn set_video_tags(
+#[tauri::command]
+async fn set_video_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<VideoTagUpdate, TagsError> {
-    let _guard = file_mutation();
-    update_video_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::set,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_video_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::set,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
-#[tauri::command(async)]
-fn add_video_tags(
+#[tauri::command]
+async fn add_video_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<VideoTagUpdate, TagsError> {
-    let _guard = file_mutation();
-    update_video_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::add,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_video_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::add,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
-#[tauri::command(async)]
-fn remove_video_tags(
+#[tauri::command]
+async fn remove_video_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<VideoTagUpdate, TagsError> {
-    let _guard = file_mutation();
-    update_video_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::remove,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_video_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::remove,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 /// Puts the same tags on every video in `result_ids`, in one call rather than
 /// one call each: a page of results is hundreds of videos, and tagging is a
 /// rename, so this has to walk them one at a time behind a single request.
-#[tauri::command(async)]
-fn add_tags_to_videos(
+#[tauri::command]
+async fn add_tags_to_videos(
     result_ids: Vec<String>,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
-) -> BulkTagUpdate {
-    let _guard = file_mutation();
-    let _timing = diagnostics::Timing::start("add_tags_to_videos");
-    tag_videos(
-        &result_ids,
-        &tags,
-        &engine,
-        ts_client::sync_rename_best_effort,
-    )
+) -> Result<BulkTagUpdate, CommandError> {
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        let _timing = diagnostics::Timing::start("add_tags_to_videos");
+        tag_videos(
+            &result_ids,
+            &tags,
+            &engine,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(background_error)
 }
 
 fn tag_videos(
@@ -1191,36 +1249,46 @@ async fn get_top_tags() -> Result<Vec<toka_search::top_tags::TopTag>, CommandErr
         .map_err(failed)
 }
 
-#[tauri::command(async)]
-fn add_folder_tags(
+#[tauri::command]
+async fn add_folder_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<FolderTagUpdate, TagsError> {
-    let _guard = file_mutation();
-    update_folder_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::add,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_folder_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::add,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
-#[tauri::command(async)]
-fn remove_folder_tags(
+#[tauri::command]
+async fn remove_folder_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<FolderTagUpdate, TagsError> {
-    let _guard = file_mutation();
-    update_folder_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::remove,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_folder_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::remove,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 /// Retags the folder the video behind `result_id` sits in. That renames the
@@ -1801,6 +1869,44 @@ pub fn run() {
 /// that they run on worker threads, two of them on one file would race, so
 /// each takes this lock for as long as it touches the filesystem.
 static FILE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Index folder changes check for overlapping roots and then insert, so two
+/// of them at once could both pass the check.
+static INDEX_FOLDER_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(not(feature = "e2e"), feature = "native-e2e")
+))]
+fn index_folder_mutation() -> std::sync::MutexGuard<'static, ()> {
+    INDEX_FOLDER_MUTATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs slow synchronous work on the blocking pool, so waiting on a lock or a
+/// helper process never holds one of the async runtime's few workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("Toka's background work stopped unexpectedly: {error}"))
+}
+
+fn background_error(message: String) -> CommandError {
+    CommandError {
+        kind: "Background",
+        message,
+    }
+}
+
+fn tags_background_error(message: String) -> TagsError {
+    TagsError {
+        kind: "Tags",
+        message,
+    }
+}
 
 fn file_mutation() -> std::sync::MutexGuard<'static, ()> {
     let _waiting = diagnostics::Timing::start("file_mutation_wait");

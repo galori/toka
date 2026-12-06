@@ -142,7 +142,7 @@ pub fn watch_ui_thread(app: tauri::AppHandle) {
 /// changes, and its own event-loop lag.
 #[tauri::command(async)]
 pub fn log_diagnostics(entries: Vec<(String, String)>) {
-    for (kind, detail) in entries.into_iter().take(100) {
+    for (kind, detail) in entries.into_iter().take(200) {
         log(&format!("web.{kind}"), &detail);
     }
 }
