@@ -453,6 +453,67 @@ test("a late launch preview does not overwrite what the viewer typed", async () 
   expect(screen.getByRole("searchbox")).toHaveValue("");
 });
 
+test("takes the launch preview back when the launch finds nothing", async () => {
+  launchPreviewMock.mockResolvedValue({ query: "path:/empty" });
+  launchIntentMock.mockImplementation(
+    () =>
+      new Promise((resolve) =>
+        setTimeout(
+          () =>
+            resolve({
+              page: {
+                query: "path:/empty",
+                page: 1,
+                pageSize: 24,
+                totalResults: 0,
+                totalPages: 0,
+                results: [],
+              },
+            }),
+          50,
+        ),
+      ),
+  );
+  render(<App />);
+
+  expect(await screen.findByDisplayValue("path:/empty")).toBeVisible();
+  await waitFor(() => expect(screen.getByRole("searchbox")).toHaveValue(""));
+});
+
+test("a failed new window leaves playback running", async () => {
+  invokeMock.mockImplementation((command: string) => {
+    if (command === "search_videos")
+      return Promise.resolve({
+        query: "clip",
+        page: 1,
+        pageSize: 24,
+        totalResults: 1,
+        totalPages: 1,
+        results: [{ id: "video-1", fileName: "clip.mp4", extension: "mp4" }],
+      });
+    if (command === "open_folder_in_new_window")
+      return Promise.reject({ kind: "NewWindow", message: "no" });
+    return Promise.resolve({ filePath: "/Videos/clip.mp4" });
+  });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.type(screen.getByRole("searchbox"), "clip{Enter}");
+  await user.click(
+    await screen.findByRole("button", { name: "Play clip.mp4" }),
+  );
+  fireEvent.loadedMetadata(await screen.findByLabelText("Playing clip.mp4"));
+  await screen.findByRole("button", { name: "Pause" });
+
+  fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith("open_folder_in_new_window", {
+      resultId: "video-1",
+    }),
+  );
+  expect(screen.getByRole("button", { name: "Pause" })).toBeVisible();
+});
+
 test("pauses the playing video when Ctrl+Shift+N opens a new window", async () => {
   invokeMock
     .mockResolvedValueOnce({

@@ -1829,17 +1829,16 @@ function Player({
     const generation = addonVideoGeneration.current;
     setAddonBusy(true);
     setAddonError(undefined);
-    if (
-      addonMenu.actions.some(
-        (action) =>
-          action.addonId === addonId &&
-          action.actionId === actionId &&
-          action.effects.includes(NEW_WINDOW_EFFECT),
-      )
-    )
-      pauseForNewWindow();
+    const opensWindow = addonMenu.actions.some(
+      (action) =>
+        action.addonId === addonId &&
+        action.actionId === actionId &&
+        action.effects.includes(NEW_WINDOW_EFFECT),
+    );
     try {
       await runAddonAction(resultId, addonId, actionId);
+      // Only once the window really started: a failure leaves playback alone.
+      if (opensWindow) pauseForNewWindow();
       if (addonVideoGeneration.current !== generation) return;
       setAddonOpen(false);
       focusPlayerShell();
@@ -1869,9 +1868,9 @@ function Player({
   const [folderError, setFolderError] = useState<string>();
   const openFolder = async () => {
     setFolderError(undefined);
-    pauseForNewWindow();
     try {
       await openFolderInNewWindow(video.id);
+      pauseForNewWindow();
     } catch (reason) {
       setFolderError(errorMessage(reason));
     }
@@ -1899,9 +1898,9 @@ function Player({
   const openParentFolder = async () => {
     const requested = video.id;
     setParentFolderError(undefined);
-    pauseForNewWindow();
     try {
       await openParentFolderInNewWindow(requested);
+      pauseForNewWindow();
     } catch (reason) {
       if (parentFolderVideo.current === requested)
         setParentFolderError(errorMessage(reason));
@@ -4720,6 +4719,7 @@ export default function App() {
   // Set once the viewer edits the query or its controls, so a late launch
   // preview does not overwrite what they chose.
   const viewerEdited = useRef(false);
+  const previewShown = useRef(false);
   const indexRefreshCheckRevision = useRef<number | undefined>(undefined);
   const [indexRefreshAvailable, setIndexRefreshAvailable] = useState(false);
   // State, not a ref: the results list unmounts for as long as a video plays,
@@ -4939,9 +4939,9 @@ export default function App() {
   // from inside the first.
   const startNewWindow = async () => {
     setError(undefined);
-    pauseForNewWindow();
     try {
       await openNewWindow();
+      pauseForNewWindow();
     } catch (reason) {
       setError(errorMessage(reason));
     }
@@ -5364,6 +5364,7 @@ export default function App() {
         )
           return;
         setQuery(preview.query);
+        previewShown.current = true;
         if (preview.addonSearch) {
           setFields(preview.addonSearch.fields);
           setMediaType(preview.addonSearch.mediaType);
@@ -5402,7 +5403,16 @@ export default function App() {
       }
       // A viewer who got a search in first has asked for something newer than
       // the command line did, and keeps it.
-      if (!launchedPage?.results.length || requestNumber.current) return;
+      if (!launchedPage?.results.length || requestNumber.current) {
+        // The launch gave nothing to show, so the preview would name a search
+        // that never ran: take it back, unless the viewer has taken over.
+        if (previewShown.current && !viewerEdited.current) {
+          setQuery("");
+          setFields(DEFAULT_SEARCH_FIELDS);
+          setMediaType(DEFAULT_MEDIA_TYPE);
+        }
+        return;
+      }
       setPage(launchedPage);
       if (launched?.addonSearch) {
         searchedQuery.current = launched.addonSearch.query;

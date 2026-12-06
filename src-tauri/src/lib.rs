@@ -568,24 +568,40 @@ struct LaunchPreview {
 }
 
 #[tauri::command]
-fn launch_preview(launched: State<'_, LaunchRequest>) -> Option<LaunchPreview> {
-    match launched.0.as_ref().ok()? {
+async fn launch_preview(
+    launched: State<'_, LaunchRequest>,
+) -> Result<Option<LaunchPreview>, CommandError> {
+    let Ok(intent) = launched.0.clone() else {
+        return Ok(None);
+    };
+    // The checks touch the disk, which may be a slow mount: keep them off the
+    // thread that paints the window.
+    tauri::async_runtime::spawn_blocking(move || preview_for(&intent))
+        .await
+        .map_err(|error| CommandError {
+            kind: "Launch",
+            message: format!("The launch preview worker stopped unexpectedly: {error}"),
+        })
+}
+
+fn preview_for(intent: &launch::LaunchIntent) -> Option<LaunchPreview> {
+    match intent {
         launch::LaunchIntent::Empty => None,
         launch::LaunchIntent::AddonSearch(search) => Some(LaunchPreview {
             query: search.query.clone(),
             addon_search: Some(search.clone()),
         }),
-        launch::LaunchIntent::Media(path) => {
-            // Only folder and file launches speak `path:`; a playlist has no
-            // query, matching what `launch_page` reports.
-            (path.is_dir() || search::is_supported_media(path, search::MediaType::Both)).then(
-                || LaunchPreview {
-                    query: query_for_location(path),
-                    addon_search: None,
-                },
-            )
-        }
+        launch::LaunchIntent::Media(path) => is_location_launch(path).then(|| LaunchPreview {
+            query: query_for_location(path),
+            addon_search: None,
+        }),
     }
+}
+
+/// Whether a launch path is a folder or media file, which `launch_page` turns
+/// into a `path:` search, rather than a playlist, which has no query.
+fn is_location_launch(path: &std::path::Path) -> bool {
+    path.is_dir() || search::is_supported_media(path, search::MediaType::Both)
 }
 
 /// What Toka was launched with, ready for the normal player or search flow.
@@ -631,7 +647,7 @@ fn launch_page(path: &std::path::Path, engine: &SearchEngine) -> Result<SearchPa
     if path.is_dir() {
         return directory_page(path, engine);
     }
-    if search::is_supported_media(path, search::MediaType::Both) {
+    if is_location_launch(path) {
         return single_file_page(path, engine);
     }
     let videos = playlist::videos(path).map_err(|message| CommandError {
@@ -1805,6 +1821,37 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_preview_names_the_search_a_launch_will_show() {
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("clip.mp4");
+        std::fs::write(&video, b"").unwrap();
+        let playlist = directory.path().join("list.m3u8");
+        std::fs::write(&playlist, b"").unwrap();
+
+        assert!(preview_for(&launch::LaunchIntent::Empty).is_none());
+        assert!(preview_for(&launch::LaunchIntent::Media(playlist)).is_none());
+        let folder = preview_for(&launch::LaunchIntent::Media(directory.path().into())).unwrap();
+        assert!(folder.query.starts_with("path:"));
+        let file = preview_for(&launch::LaunchIntent::Media(video)).unwrap();
+        assert!(file.query.starts_with("path:") && file.addon_search.is_none());
+        let addon = addons::AddonSearchLaunch {
+            query: "@someone".into(),
+            fields: search::SearchFields {
+                tags: false,
+                file_name: true,
+                path: false,
+            },
+            media_type: search::MediaType::Videos,
+            addon_id: "tiktok".into(),
+            capture: "handle".into(),
+            value: "@someone".into(),
+        };
+        let preview = preview_for(&launch::LaunchIntent::AddonSearch(addon)).unwrap();
+        assert_eq!(preview.query, "@someone");
+        assert!(preview.addon_search.is_some());
+    }
     use std::path::Path;
     use toka_search::search_log::SearchLogContext;
 
