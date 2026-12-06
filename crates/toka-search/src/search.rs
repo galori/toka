@@ -862,40 +862,54 @@ impl SearchEngine {
                 CandidateSet::default()
             }
         };
-        let mut candidates = found.paths;
+        let candidates = found.paths;
         // The durations that rode along with these very paths: sorting,
         // duration filters, badges, and the snapshot all read from this
         // map, so later pages never ask the provider again.
         let durations = found.durations;
-        if let Err(error) = self.provider.retain_visible_paths(&mut candidates) {
+        let resolved = resolve_path_terms(&terms);
+        // Cheapest checks first. A broad query hands over every indexed
+        // file, and each filesystem call made before the query has rejected
+        // a path costs a network round trip on a shared library.
+        let accepts = |path: &Path| -> bool {
+            if !is_supported_media(path, request.media_type) {
+                self.logger
+                    .record_filtered(context, path, "unsupported media type");
+                return false;
+            }
+            if !matches_query(path, &expression, request.fields, &resolved, &durations) {
+                self.logger
+                    .record_filtered(context, path, "query did not match");
+                return false;
+            }
+            if path.is_file() && !is_non_empty_file(path) {
+                self.logger.record_filtered(context, path, "empty file");
+                return false;
+            }
+            if !filter(path) {
+                self.logger
+                    .record_filtered(context, path, "add-on filter did not match");
+                return false;
+            }
+            true
+        };
+        let mut indexed: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|path| accepts(path))
+            .collect();
+        // Visibility (hidden folders, watched roots) walks every ancestor of
+        // a path, so it only runs on the paths that matched.
+        if let Err(error) = self.provider.retain_visible_paths(&mut indexed) {
             if !covered {
                 return Err(error);
             }
             self.logger.record_error(context, &error.to_string());
-            candidates = Vec::new();
+            indexed = Vec::new();
         }
-        candidates.extend(direct);
-        let resolved = resolve_path_terms(&terms);
-        for path in candidates {
-            if !is_supported_media(&path, request.media_type) {
-                self.logger
-                    .record_filtered(context, &path, "unsupported media type");
-                continue;
-            }
-            if path.is_file() && !is_non_empty_file(&path) {
-                self.logger.record_filtered(context, &path, "empty file");
-                continue;
-            }
-            if !matches_query(&path, &expression, request.fields, &resolved, &durations) {
-                self.logger
-                    .record_filtered(context, &path, "query did not match");
-                continue;
-            }
-            if !filter(&path) {
-                self.logger
-                    .record_filtered(context, &path, "add-on filter did not match");
-                continue;
-            }
+        for path in indexed
+            .into_iter()
+            .chain(direct.into_iter().filter(|path| accepts(path)))
+        {
             if !seen.insert(path.clone()) {
                 self.logger
                     .record_filtered(context, &path, "duplicate path");
