@@ -215,6 +215,13 @@ pub trait SearchProvider: Send + Sync {
     fn revision(&self) -> u64 {
         0
     }
+
+    /// Whether the index holds any file below `folder`, or `None` when the
+    /// provider cannot tell. Lets the engine retire a folder rename once the
+    /// index has caught up with it.
+    fn has_files_under(&self, _folder: &Path) -> Option<bool> {
+        None
+    }
 }
 
 pub struct SearchEngine {
@@ -926,6 +933,7 @@ impl SearchEngine {
                 }
             }
         }
+        let mut retired_folders: Vec<PathBuf> = Vec::new();
         let should_prune = {
             let renamed = self.renamed_paths.lock().unwrap();
             let folders = self.renamed_folders.lock().unwrap();
@@ -965,11 +973,27 @@ impl SearchEngine {
             );
             // An index that drops names whose file is gone drops a renamed
             // folder's whole contents, so they are listed from the folder.
-            for folder in folders.values() {
-                files_under(folder, &mut paths);
+            // Once the index holds the folder under its new name and nothing
+            // under the old one, the rename is no longer pending: retire it
+            // instead of walking the folder from disk on every search.
+            for (from, to) in folders.iter() {
+                if self.provider.has_files_under(to) == Some(true)
+                    && self.provider.has_files_under(from) == Some(false)
+                {
+                    retired_folders.push(from.clone());
+                    continue;
+                }
+                files_under(to, &mut paths);
             }
             should_prune
         };
+        if !retired_folders.is_empty() {
+            self.update_rename_overlay_locked(|_, folders| {
+                let before = folders.len();
+                folders.retain(|from, _| !retired_folders.contains(from));
+                folders.len() != before
+            });
+        }
         if should_prune {
             self.update_rename_overlay_locked(|renamed, _| {
                 let before = renamed.len();
@@ -2620,6 +2644,16 @@ mod tests {
                 .iter()
                 .filter_map(|path| self.durations.get(path).map(|ms| (path.clone(), *ms)))
                 .collect()
+        }
+
+        fn has_files_under(&self, folder: &Path) -> Option<bool> {
+            Some(
+                self.paths
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|path| path.starts_with(folder)),
+            )
         }
     }
 
@@ -5446,6 +5480,8 @@ mod tests {
             vec![tagged.join("clip-a.mp4"), tagged.join("clip-b.mp4")];
         let refreshed = engine.search(request("clip")).unwrap();
         assert_eq!(refreshed.total_results, 2);
+        // The rename is retired, so later searches stop walking the folder.
+        assert!(engine.renamed_folders.lock().unwrap().is_empty());
 
         // And a folder tag is something a search can find.
         let by_tag = engine.search(request("beach")).unwrap();

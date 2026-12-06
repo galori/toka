@@ -2310,6 +2310,23 @@ impl OwnedIndex {
         Ok(())
     }
 
+    /// Whether any indexed file lives below `folder`.
+    pub(crate) fn has_files_under(&self, folder: &Path) -> Result<bool, OwnedIndexError> {
+        if self.is_empty_database() {
+            return Ok(false);
+        }
+        let (_, low, high) = path_subtree_bounds(folder);
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM files WHERE path >= ?1 AND path < ?2 LIMIT 1",
+                params![low, high],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub(crate) fn revision(&self) -> Result<u64, OwnedIndexError> {
         if self.is_empty_database() {
             return Ok(0);
@@ -2863,10 +2880,7 @@ impl OwnedIndex {
         for dir in incomplete_dirs {
             // Rows under a folder that could not be read in full were not
             // seen this scan; keep them rather than treat them as deleted.
-            let mut low = path_bytes(dir);
-            low.push(b'/');
-            let mut high = path_bytes(dir);
-            high.push(b'0');
+            let (_, low, high) = path_subtree_bounds(dir);
             transaction.execute(
                 "UPDATE root_files SET scan_generation = ?2
                  WHERE root_id = ?1 AND scan_generation != ?2
@@ -3534,8 +3548,14 @@ impl OwnedIndex {
             }
         }
         let moved_files = {
-            let mut statement = self.connection.prepare("SELECT id, path FROM files")?;
-            let rows = statement.query_map([], |row| {
+            // Only the moved file or the rows below the moved folder: the
+            // path index answers this without reading the whole library.
+            let (from_exact, range_low, range_high) = path_subtree_bounds(from);
+            let mut statement = self.connection.prepare(
+                "SELECT id, path FROM files
+                 WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            let rows = statement.query_map(params![from_exact, range_low, range_high], |row| {
                 Ok((row.get::<_, i64>(0)?, path_from_bytes(row.get(1)?)))
             })?;
             let mut moved_files = Vec::new();
@@ -3757,6 +3777,18 @@ fn folders_search_text(path: &Path) -> String {
         .unwrap_or_else(|| Path::new(""))
         .to_string_lossy()
         .to_lowercase()
+}
+
+/// The exact key of `path` and the half-open key range holding everything
+/// below it, for `WHERE path = ?1 OR (path >= ?2 AND path < ?3)` lookups
+/// that stay on the unique path index.
+fn path_subtree_bounds(path: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let exact = path_bytes(path);
+    let mut low = exact.clone();
+    low.push(b'/');
+    let mut high = exact.clone();
+    high.push(b'0');
+    (exact, low, high)
 }
 
 #[cfg(unix)]
