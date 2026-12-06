@@ -99,7 +99,7 @@ impl SearchLogger {
         trace
     }
 
-    fn system_path() -> PathBuf {
+    pub fn system_path() -> PathBuf {
         #[cfg(target_os = "macos")]
         let path = dirs::home_dir()
             .unwrap_or_else(std::env::temp_dir)

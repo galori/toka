@@ -212,6 +212,9 @@ function describeScannedDirectory(directory: ScannedDirectory): string {
   ].join(" · ");
 }
 
+const INDEX_POLL_BUSY_MS = 1_000;
+const INDEX_POLL_IDLE_MS = 5_000;
+
 function indexIsActive(index?: IndexState): boolean {
   return Boolean(
     index?.supported &&
@@ -5376,15 +5379,44 @@ export default function App() {
     };
   }, []);
 
+  // Each read starts helper processes and walks the index, so it runs only
+  // while the results or setup screen is showing, quickly while folders are
+  // being scanned and slowly otherwise, and never two at once.
+  const indexSupported = managedIndex?.supported === true;
+  const indexBusy = indexIsActive(managedIndex);
+  const indexPollInFlight = useRef(false);
+  const indexPollPaused = useRef(false);
   useEffect(() => {
-    if (!managedIndex?.supported) return;
-    const poll = window.setInterval(() => {
+    if (!indexSupported) return;
+    if (playing) {
+      indexPollPaused.current = true;
+      return;
+    }
+    const poll = () => {
+      if (indexPollInFlight.current) return;
+      indexPollInFlight.current = true;
       void indexState()
-        .then(setManagedIndex)
-        .catch(() => {});
-    }, 1_000);
-    return () => window.clearInterval(poll);
-  }, [managedIndex?.supported]);
+        .then((next) =>
+          setManagedIndex((current) =>
+            JSON.stringify(current) === JSON.stringify(next) ? current : next,
+          ),
+        )
+        .catch(() => {})
+        .finally(() => {
+          indexPollInFlight.current = false;
+        });
+    };
+    // Whatever changed while a video played is read as soon as it ends.
+    if (indexPollPaused.current) {
+      indexPollPaused.current = false;
+      poll();
+    }
+    const timer = window.setInterval(
+      poll,
+      indexBusy ? INDEX_POLL_BUSY_MS : INDEX_POLL_IDLE_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, [indexSupported, indexBusy, playing]);
 
   const managedIndexIsActive = indexIsActive(managedIndex);
   const managedIndexActiveFolderCount =
