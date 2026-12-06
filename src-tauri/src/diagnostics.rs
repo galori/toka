@@ -63,7 +63,10 @@ pub fn log(kind: &str, detail: &str) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    append(path, &format_line(seconds, std::process::id(), kind, detail));
+    append(
+        path,
+        &format_line(seconds, std::process::id(), kind, detail),
+    );
 }
 
 /// Runs `work` and logs it when it was slow.
@@ -72,7 +75,10 @@ pub fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
     let result = work();
     let elapsed = started.elapsed();
     if elapsed >= SLOW_COMMAND {
-        log("slow-command", &format!("{name} took {} ms", elapsed.as_millis()));
+        log(
+            "slow-command",
+            &format!("{name} took {} ms", elapsed.as_millis()),
+        );
     }
     result
 }
@@ -121,7 +127,10 @@ pub fn watch_ui_thread(app: tauri::AppHandle) {
         }
         match receiver.recv_timeout(Duration::from_secs(60)) {
             Ok(late) if late >= STALL => {
-                log("ui-stall", &format!("UI thread answered {} ms late", late.as_millis()));
+                log(
+                    "ui-stall",
+                    &format!("UI thread answered {} ms late", late.as_millis()),
+                );
             }
             Ok(_) => {}
             Err(_) => log("ui-stall", "UI thread did not answer for 60 s"),
