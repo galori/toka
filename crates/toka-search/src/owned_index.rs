@@ -285,6 +285,11 @@ pub struct ScanProgress {
     pub updated_at_ns: i64,
     pub scan_rate: f64,
     pub error: Option<String>,
+    /// Rows this scan inserted or rewrote, as opposed to confirmed unchanged.
+    /// Not persisted: it lets a repeat scan tell the daemon whether it found
+    /// anything new worth thumbnailing.
+    #[serde(skip)]
+    pub files_changed: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,6 +321,7 @@ impl ScanProgress {
             updated_at_ns: now,
             scan_rate: 0.0,
             error: None,
+            files_changed: 0,
         }
     }
 
@@ -2751,7 +2757,7 @@ impl OwnedIndex {
         let mut videos = 0u64;
         let mut images = 0u64;
         for file in batch.drain(..) {
-            transaction.execute(
+            let changed_rows = transaction.execute(
                 "INSERT INTO files (
                     path, display_path, file_name, extension, media_type,
                     size_bytes, created_at_ns, modified_at_ns,
@@ -2773,7 +2779,17 @@ impl OwnedIndex {
                     END,
                     file_name_search = excluded.file_name_search,
                     tags_search = excluded.tags_search,
-                    folders_search = excluded.folders_search",
+                    folders_search = excluded.folders_search
+                 WHERE files.display_path IS NOT excluded.display_path
+                    OR files.file_name IS NOT excluded.file_name
+                    OR files.extension IS NOT excluded.extension
+                    OR files.media_type IS NOT excluded.media_type
+                    OR files.size_bytes IS NOT excluded.size_bytes
+                    OR files.created_at_ns IS NOT excluded.created_at_ns
+                    OR files.modified_at_ns IS NOT excluded.modified_at_ns
+                    OR files.file_name_search IS NOT excluded.file_name_search
+                    OR files.tags_search IS NOT excluded.tags_search
+                    OR files.folders_search IS NOT excluded.folders_search",
                 params![
                     file.path_bytes,
                     file.path.to_string_lossy(),
@@ -2788,6 +2804,7 @@ impl OwnedIndex {
                     file.folders_search,
                 ],
             )?;
+            progress.files_changed = progress.files_changed.saturating_add(changed_rows as u64);
             let file_id: i64 = transaction.query_row(
                 "SELECT id FROM files WHERE path = ?1",
                 [file.path_bytes],
@@ -2969,6 +2986,7 @@ impl OwnedIndex {
                     updated_at_ns,
                     scan_rate: files_indexed as f64 * 1_000_000_000.0 / elapsed_ns as f64,
                     error: row.get(15)?,
+                    files_changed: 0,
                 })
             })
             .optional()
@@ -4498,6 +4516,28 @@ mod tests {
         );
         let progress = index.scan_progress("root").unwrap().unwrap();
         assert_eq!(progress.phase, ScanPhase::Ready);
+    }
+
+    #[test]
+    fn a_repeat_scan_reports_only_the_files_that_actually_changed() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("media");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.mp4"), b"clip").unwrap();
+        std::fs::write(root.join("b.mp4"), b"clip").unwrap();
+        let mut index = OwnedIndex::open(&directory.path().join("index.sqlite3")).unwrap();
+        index.insert_root("root", &root).unwrap();
+
+        let first = index.scan_root("root", &root, |_| {}).unwrap();
+        let unchanged = index.scan_root("root", &root, |_| {}).unwrap();
+        std::fs::write(root.join("b.mp4"), b"a longer clip").unwrap();
+        std::fs::write(root.join("c.mp4"), b"clip").unwrap();
+        let changed = index.scan_root("root", &root, |_| {}).unwrap();
+
+        assert_eq!(first.files_changed, 2);
+        assert_eq!(unchanged.files_changed, 0);
+        assert_eq!(changed.files_changed, 2);
     }
 
     #[test]
