@@ -16,7 +16,10 @@ use std::{
 use uuid::Uuid;
 
 pub const PAGE_SIZE: usize = 24;
-const SNAPSHOT_TTL: Duration = Duration::from_secs(10 * 60);
+/// Idle time before a search snapshot is dropped. Each page fetch renews it.
+/// It is long because a shuffled playlist only asks for page two once the
+/// first page of videos has finished playing, which can be hours later.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_SNAPSHOTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -414,7 +417,7 @@ struct SearchSnapshot {
     paths: Vec<PathBuf>,
     durations: Arc<HashMap<PathBuf, u64>>,
     index_revision: u64,
-    created_at: Instant,
+    last_used_at: Instant,
 }
 
 #[derive(Default)]
@@ -698,7 +701,7 @@ impl SearchEngine {
             paths,
             durations: Arc::new(durations),
             index_revision: self.provider.revision(),
-            created_at: Instant::now(),
+            last_used_at: Instant::now(),
         };
         let mut snapshots = self.snapshots.lock().unwrap();
         self.prune_snapshots(&mut snapshots);
@@ -706,7 +709,7 @@ impl SearchEngine {
             let Some(oldest) = snapshots
                 .by_id
                 .values()
-                .min_by_key(|saved| saved.created_at)
+                .min_by_key(|saved| saved.last_used_at)
                 .map(|saved| saved.id.clone())
             else {
                 break;
@@ -736,17 +739,21 @@ impl SearchEngine {
             .as_ref()
             .or(snapshots.active.as_ref())
             .ok_or(SearchError::SearchExpired)?;
+        let id = id.clone();
+        // Sliding expiry: a snapshot someone is still paging through (or
+        // playing a shuffled queue from) must not expire mid-use.
         let snapshot = snapshots
             .by_id
-            .get(id)
+            .get_mut(&id)
             .filter(|saved| {
                 saved.query == query
                     && saved.fields == request.fields
                     && saved.media_type == request.media_type
                     && same_sort(saved.sort, request.sort)
             })
-            .cloned()
             .ok_or(SearchError::SearchExpired)?;
+        snapshot.last_used_at = Instant::now();
+        let snapshot = snapshot.clone();
         Ok(snapshot)
     }
 
@@ -754,7 +761,7 @@ impl SearchEngine {
         let now = Instant::now();
         snapshots
             .by_id
-            .retain(|_, saved| now.duration_since(saved.created_at) < self.snapshot_ttl);
+            .retain(|_, saved| now.duration_since(saved.last_used_at) < self.snapshot_ttl);
         if snapshots
             .active
             .as_ref()
@@ -3200,6 +3207,23 @@ mod tests {
 
         assert!(matches!(error, SearchError::SearchExpired));
         assert!(error.to_string().contains("page one"));
+    }
+
+    #[test]
+    fn paging_keeps_a_snapshot_alive_past_its_original_expiry() {
+        let directory = tempdir().unwrap();
+        let paths = clips(directory.path(), 30);
+        let engine = SearchEngine::new_with_snapshot_ttl(
+            Arc::new(FakeProvider::new(paths)),
+            Duration::from_millis(400),
+        );
+        let first = engine.search(request("clip")).unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut next_request = page_two("clip");
+            next_request.search_id = Some(first.search_id.clone());
+            engine.search(next_request).unwrap();
+        }
     }
 
     /// Asking the same question again is a new search, and gets a new order —
