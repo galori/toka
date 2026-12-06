@@ -1298,7 +1298,11 @@ const HELP_SECTIONS: HelpSection[] = [
         shortcut: "Y",
         description: "Pick a common tag: 1-9 and 0 toggle the ten most used",
       },
-      { shortcut: "Ctrl+Shift+A", description: "Open actions from add-ons" },
+      {
+        shortcut: "Ctrl+Shift+A",
+        description:
+          "Open actions from add-ons; then 1-9 runs the numbered action",
+      },
       {
         shortcut: "F",
         description: "Enter or leave fullscreen",
@@ -1755,6 +1759,24 @@ function Player({
     window.addEventListener("pointerdown", closeOutside);
     return () => window.removeEventListener("pointerdown", closeOutside);
   }, [addonOpen]);
+  // While the menu is open, 1-9 runs the action with that number.
+  const runAddonByDigit = (event: {
+    key: string;
+    ctrlKey: boolean;
+    altKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+    preventDefault: () => void;
+  }) => {
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey)
+      return false;
+    if (!/^[1-9]$/.test(event.key)) return false;
+    const action = addonMenu.actions[Number(event.key) - 1];
+    if (!action) return false;
+    event.preventDefault();
+    if (!addonBusy) void runSelectedAddon(action.addonId, action.actionId);
+    return true;
+  };
   const handleAddonMenuKeyDown = (
     event: ReactKeyboardEvent<HTMLDivElement>,
   ) => {
@@ -1766,6 +1788,7 @@ function Player({
       closeAddonMenu(true);
       return;
     }
+    if (runAddonByDigit(event)) return;
     const actions = Array.from(
       event.currentTarget.querySelectorAll<HTMLButtonElement>(
         '[role="menuitem"]:not(:disabled)',
@@ -3509,6 +3532,7 @@ function Player({
       if (addonOpen) {
         if (event.altKey) return;
         if (event.key === "Escape") run(() => closeAddonMenu(true));
+        else runAddonByDigit(event);
         return;
       }
       if (pickingFavorite) {
@@ -3814,9 +3838,10 @@ function Player({
               tabIndex={-1}
               onKeyDown={handleAddonMenuKeyDown}
             >
-              {addonMenu.actions.map((action) => (
-                <button
-                  type="button"
+              {addonMenu.actions.slice(0, 9).map((action, index) => (
+                <ControlButton
+                  shortcut={String(index + 1)}
+                  className="addon-menu-item"
                   role="menuitem"
                   key={`${action.addonId}:${action.actionId}`}
                   disabled={addonBusy}
@@ -3826,7 +3851,7 @@ function Player({
                 >
                   <strong>{action.label}</strong>
                   <span>{action.effects.join(" · ")}</span>
-                </button>
+                </ControlButton>
               ))}
               {addonMenu.errors.map((message) => (
                 <p role="alert" className="addon-error" key={message}>
