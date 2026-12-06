@@ -2860,7 +2860,7 @@ test("uses the overlay player controls from the design", async () => {
   for (const name of [
     "Rotate left",
     "Rotate right",
-    "Loop: playlist",
+    "Loop: all videos",
     "Enter fullscreen",
   ]) {
     expect(utilities).toContainElement(screen.getByRole("button", { name }));
@@ -3667,59 +3667,6 @@ test("keeps a scrub made after the swapped source starts loading", async () => {
   fireEvent.loadedMetadata(video);
   // The metadata handler keeps the scrub instead of undoing it.
   expect(video).toHaveProperty("currentTime", 40);
-});
-
-test("stays stopped when a retag lands after loop-off ended the video", async () => {
-  invokeMock
-    .mockResolvedValueOnce({
-      query: "tagged",
-      page: 1,
-      pageSize: 24,
-      totalResults: 1,
-      totalPages: 1,
-      results: [
-        {
-          id: "video-1",
-          fileName: "tagged.mp4",
-          extension: "mp4",
-          tags: ["review", "work"],
-        },
-      ],
-    })
-    .mockResolvedValueOnce({ filePath: "/Videos/tagged.mp4" })
-    .mockResolvedValueOnce({
-      fileName: "tagged [review].mp4",
-      tags: ["review"],
-    })
-    .mockResolvedValueOnce({ filePath: "/Videos/tagged [review].mp4" });
-  const user = userEvent.setup();
-  render(<App />);
-
-  await user.type(screen.getByRole("searchbox"), "tagged{Enter}");
-  await user.click(
-    await screen.findByRole("button", { name: "Play tagged.mp4" }),
-  );
-  const video = await screen.findByLabelText("Playing tagged.mp4");
-  Object.defineProperty(video, "duration", { configurable: true, value: 120 });
-  fireEvent.loadedMetadata(video);
-
-  await user.click(loopControl());
-  await user.click(loopControl());
-  expect(loopControl()).toHaveAccessibleName("Loop: off");
-  fireEvent.ended(video);
-  // Scrub back without pressing Play: the video stays stopped.
-  fireEvent.change(screen.getByRole("slider", { name: "Video timeline" }), {
-    target: { value: "10" },
-  });
-
-  fireEvent.click(screen.getByRole("button", { name: "Remove tag work" }));
-  await screen.findByDisplayValue("/Videos/tagged [review].mp4");
-
-  (video as HTMLVideoElement).currentTime = 0;
-  fireEvent.loadedMetadata(video);
-  // The position is restored, but the video does not start on its own.
-  expect(video).toHaveProperty("currentTime", 10);
-  expect(screen.getByRole("button", { name: "Play" })).toBeVisible();
 });
 
 test("retries the retag refresh once when it fails", async () => {
@@ -5558,13 +5505,12 @@ test("leaves windowed playback with its permanent playlist and its controls up",
   }
 });
 
-// A three-state control cannot say which state it is in with `aria-pressed`,
-// so its name is what the tests read.
+// The control names the mode it is in, and that name is what the tests read.
 function loopControl() {
   return screen.getByRole("button", { name: /^Loop: / });
 }
 
-test("cycles the loop control through the playlist, one video and off", async () => {
+test("toggles the loop control between all videos and the current video", async () => {
   invokeMock
     .mockResolvedValueOnce({
       query: "clip",
@@ -5585,26 +5531,23 @@ test("cycles the loop control through the playlist, one video and off", async ()
   await screen.findByLabelText("Video controls");
 
   // Looping the whole playlist is the default, so a sitting keeps going.
-  expect(loopControl()).toHaveAccessibleName("Loop: playlist");
+  expect(loopControl()).toHaveAccessibleName("Loop: all videos");
   expect(loopControl()).toHaveClass("loop-button", "on");
   expect(loopControl().querySelector(".loop-one")).not.toBeInTheDocument();
 
   await user.click(loopControl());
-  expect(loopControl()).toHaveAccessibleName("Loop: this video");
+  expect(loopControl()).toHaveAccessibleName("Loop: current video");
   expect(loopControl()).toHaveClass("on");
   // VLC's marker for repeating one video: a "1" drawn between the arrows.
   expect(loopControl().querySelector(".loop-one")).toBeInTheDocument();
 
   await user.click(loopControl());
-  expect(loopControl()).toHaveAccessibleName("Loop: off");
-  expect(loopControl()).not.toHaveClass("on");
-
-  await user.click(loopControl());
-  expect(loopControl()).toHaveAccessibleName("Loop: playlist");
+  expect(loopControl()).toHaveAccessibleName("Loop: all videos");
+  expect(loopControl().querySelector(".loop-one")).not.toBeInTheDocument();
 
   // The keyboard cycles the same way.
   fireEvent.keyDown(window, { key: "l" });
-  expect(loopControl()).toHaveAccessibleName("Loop: this video");
+  expect(loopControl()).toHaveAccessibleName("Loop: current video");
   expect(loopControl()).toHaveAttribute("aria-keyshortcuts", "L");
 });
 
@@ -5676,90 +5619,6 @@ test("repeats the current video in loop-one mode without leaving the playlist", 
   expect(screen.getByLabelText("Playing playlist-1.mp4")).toBeVisible();
   expect(screen.getByText("Playlist video 1 of 2")).toBeVisible();
   expect(screen.getByLabelText("Video timeline")).toHaveValue("0");
-});
-
-test("stops instead of advancing when looping is off", async () => {
-  const results = [1, 2].map((number) => ({
-    id: `video-${number}`,
-    fileName: `playlist-${number}.mp4`,
-    extension: "mp4",
-  }));
-  invokeMock
-    .mockResolvedValueOnce({
-      query: "playlist",
-      page: 1,
-      pageSize: 24,
-      totalResults: 2,
-      totalPages: 1,
-      results,
-    })
-    .mockResolvedValue({ filePath: "/Videos/playlist-1.mp4" });
-  const user = userEvent.setup();
-  render(<App />);
-
-  await user.type(screen.getByRole("searchbox"), "playlist{Enter}");
-  await user.click(await screen.findByRole("button", { name: "Play all" }));
-  const video = await screen.findByLabelText("Playing playlist-1.mp4");
-  Object.defineProperty(video, "duration", { configurable: true, value: 120 });
-  fireEvent.loadedMetadata(video);
-
-  await user.click(loopControl());
-  await user.click(loopControl());
-  expect(loopControl()).toHaveAccessibleName("Loop: off");
-
-  const play = vi
-    .spyOn(HTMLMediaElement.prototype, "play")
-    .mockResolvedValue(undefined);
-  play.mockClear();
-  fireEvent.ended(video);
-
-  // "Off" means this one video and then nothing, even in the middle of a list.
-  expect(screen.getByLabelText("Playing playlist-1.mp4")).toBeVisible();
-  expect(screen.getByText("Playlist video 1 of 2")).toBeVisible();
-  expect(play).not.toHaveBeenCalled();
-});
-
-test("fills the scrubber to the whole duration when a video ends", async () => {
-  const results = [1, 2].map((number) => ({
-    id: `video-${number}`,
-    fileName: `playlist-${number}.mp4`,
-    extension: "mp4",
-  }));
-  invokeMock
-    .mockResolvedValueOnce({
-      query: "playlist",
-      page: 1,
-      pageSize: 24,
-      totalResults: 2,
-      totalPages: 1,
-      results,
-    })
-    .mockResolvedValue({ filePath: "/Videos/playlist-1.mp4" });
-  const user = userEvent.setup();
-  render(<App />);
-
-  await user.type(screen.getByRole("searchbox"), "playlist{Enter}");
-  await user.click(await screen.findByRole("button", { name: "Play all" }));
-  const video = await screen.findByLabelText("Playing playlist-1.mp4");
-  Object.defineProperty(video, "duration", { configurable: true, value: 120 });
-  fireEvent.loadedMetadata(video);
-
-  // The engine stops reporting time a little short of the end, which left the
-  // bar visibly unfinished and made every video look as though it had been cut.
-  Object.defineProperty(video, "currentTime", {
-    configurable: true,
-    writable: true,
-    value: 112,
-  });
-  fireEvent.timeUpdate(video);
-  const timeline = screen.getByLabelText("Video timeline");
-  expect(timeline).toHaveValue("112");
-
-  await user.click(loopControl());
-  await user.click(loopControl());
-  fireEvent.ended(video);
-  expect(timeline).toHaveValue("120");
-  expect(screen.getByText("2:00 / 2:00")).toBeVisible();
 });
 
 test("rotates web playback clockwise and counter-clockwise", async () => {
@@ -6433,7 +6292,7 @@ test("keyboard shortcuts control player actions without hijacking search input",
   fireEvent.keyDown(window, { key: "PageUp" });
   expect(await screen.findByLabelText("Playing clip-1.mp4")).toBeVisible();
   fireEvent.keyDown(window, { key: "l" });
-  expect(loopControl()).toHaveAccessibleName("Loop: this video");
+  expect(loopControl()).toHaveAccessibleName("Loop: current video");
   fireEvent.keyDown(window, { key: "f" });
   expect(requestFullscreen).toHaveBeenCalledOnce();
 
@@ -6505,7 +6364,7 @@ test("loops a playlist back to its first video", async () => {
   await user.type(screen.getByRole("searchbox"), "playlist{Enter}");
   await user.click(await screen.findByRole("button", { name: "Play all" }));
   // Looping the playlist is the default, so nothing has to be turned on first.
-  expect(loopControl()).toHaveAccessibleName("Loop: playlist");
+  expect(loopControl()).toHaveAccessibleName("Loop: all videos");
   fireEvent.ended(await screen.findByLabelText("Playing playlist-1.mp4"));
   fireEvent.ended(await screen.findByLabelText("Playing playlist-2.mp4"));
   expect(await screen.findByLabelText("Playing playlist-1.mp4")).toBeVisible();
@@ -7875,69 +7734,6 @@ test("native playlist advances when libmpv reports end of file", async () => {
     ),
   ).toBeVisible();
   expect(screen.getByText("Playlist video 2 of 2")).toBeVisible();
-});
-
-test("runs the native scrubber to the end and honours loop off", async () => {
-  const results = [1, 2].map((number) => ({
-    id: `native-${number}`,
-    fileName: `native-${number}.mp4`,
-    extension: "mp4",
-  }));
-  let ended = false;
-  invokeMock.mockImplementation((command: string, args?: unknown) => {
-    if (command === "search_videos") {
-      return Promise.resolve({
-        query: "native",
-        page: 1,
-        pageSize: 24,
-        totalResults: 2,
-        totalPages: 1,
-        results,
-      });
-    }
-    if (command === "prepare_video") {
-      const resultId = (args as { resultId: string }).resultId;
-      return Promise.resolve({
-        filePath: `/Videos/${resultId}.mp4`,
-        playbackBackend: "native",
-      });
-    }
-    if (command === "native_video_rotation") return Promise.resolve(0);
-    if (command === "native_playback_state") {
-      // mpv's last reported position falls short of the duration, which is what
-      // stopped the scrubber before the end of the bar.
-      return Promise.resolve({
-        duration: 30,
-        currentTime: ended ? 28 : 4,
-        paused: ended,
-        ended,
-      });
-    }
-    return Promise.resolve();
-  });
-  const user = userEvent.setup();
-  render(<App />);
-
-  await user.type(screen.getByRole("searchbox"), "native{Enter}");
-  await user.click(await screen.findByRole("button", { name: "Play all" }));
-  await screen.findByLabelText("Playing native-1.mp4");
-  await waitFor(() =>
-    expect(screen.getByLabelText("Video timeline")).toHaveValue("4"),
-  );
-
-  await user.click(loopControl());
-  await user.click(loopControl());
-  expect(loopControl()).toHaveAccessibleName("Loop: off");
-
-  ended = true;
-  await waitFor(
-    () => expect(screen.getByLabelText("Video timeline")).toHaveValue("30"),
-    { timeout: 2_000 },
-  );
-  expect(screen.getByText("0:30 / 0:30")).toBeVisible();
-  // "Off" holds at the end of this video rather than starting the next one.
-  expect(screen.getByLabelText("Playing native-1.mp4")).toBeVisible();
-  expect(screen.getByText("Playlist video 1 of 2")).toBeVisible();
 });
 
 test("hands the search results to another player installed on this computer", async () => {
@@ -10296,7 +10092,7 @@ test("a pause that lands as a looped native video ends is not undone by the rest
   );
   await user.click(await screen.findByRole("button", { name: "Pause" }));
   fireEvent.keyDown(window, { key: "l" });
-  expect(loopControl()).toHaveAccessibleName("Loop: this video");
+  expect(loopControl()).toHaveAccessibleName("Loop: current video");
   invokeMock.mockClear();
 
   // The engine reports the end only after the viewer has paused: the poll
@@ -10356,7 +10152,7 @@ test("a scrub during a loop restart seek still resumes native playback", async (
   );
   await screen.findByLabelText("Playing native.mp4");
   fireEvent.keyDown(window, { key: "l" });
-  expect(loopControl()).toHaveAccessibleName("Loop: this video");
+  expect(loopControl()).toHaveAccessibleName("Loop: current video");
   invokeMock.mockClear();
 
   ended = true;

@@ -19,7 +19,7 @@ const utilityControls = [
   "Subtitles",
   "Rotate left",
   "Rotate right",
-  "Loop: playlist",
+  "Loop: all videos",
   // The heading's playlist toggle is out of reach in fullscreen, so the overlay
   // carries one of its own.
   "Playlist",
@@ -215,9 +215,9 @@ describe("Toka player controls", () => {
     // button on its own. Looping the one video instead leaves playing and
     // paused as the only two states, and the button as the only way between
     // them, so a rename here can only be the click that caused it.
-    await $('.player-utilities button[aria-label="Loop: playlist"]').click();
+    await $('.player-utilities button[aria-label="Loop: all videos"]').click();
     await $(
-      '.player-utilities button[aria-label="Loop: this video"]',
+      '.player-utilities button[aria-label="Loop: current video"]',
     ).waitForExist();
 
     const toggle = await $(".player-transport button.play-button");

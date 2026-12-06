@@ -1112,17 +1112,16 @@ export const THUMBNAIL_SIZE_MIN = 60;
 export const THUMBNAIL_SIZE_MAX = 360;
 export const THUMBNAIL_SIZE_STEP = 20;
 
-// Every result page is a playlist now, so looping has VLC's three states rather
-// than a single on/off. Three states cannot be expressed with `aria-pressed`,
-// so the control names the one it is in and the pointer or the L key cycles.
-type LoopMode = "playlist" | "one" | "off";
+// Every result page is a playlist now, so playback always loops: either the
+// whole list or just the current video. The control names the mode it is in and
+// the pointer or the L key toggles between the two.
+type LoopMode = "playlist" | "one";
 
-const LOOP_MODES: LoopMode[] = ["playlist", "one", "off"];
+const LOOP_MODES: LoopMode[] = ["playlist", "one"];
 
 const LOOP_LABELS: Record<LoopMode, string> = {
-  playlist: "Loop: playlist",
-  one: "Loop: this video",
-  off: "Loop: off",
+  playlist: "Loop: all videos",
+  one: "Loop: current video",
 };
 
 // DOM key names are what `aria-keyshortcuts` wants; these are what a viewer
@@ -1273,7 +1272,7 @@ const HELP_SECTIONS: HelpSection[] = [
       { shortcut: "0 5 1", description: "Mute, half, or full volume" },
       { shortcut: "[ ]", description: "Rotate left or right" },
       { shortcut: "A", description: "Cycle aspect ratio" },
-      { shortcut: "L", description: "Cycle loop mode" },
+      { shortcut: "L", description: "Toggle loop: all videos or current video" },
       { shortcut: "P", description: "Show or hide the playlist" },
       { shortcut: "R", description: "Shuffle the playlist" },
       { shortcut: "D", description: "Change image display duration" },
@@ -2639,14 +2638,6 @@ function Player({
       restart();
       return;
     }
-    // "Off" means play the video the viewer is on and stop there, so it does
-    // not move on to the next entry even in the middle of a playlist. The stop
-    // reads as a pause to anything that would otherwise resume playback — a
-    // retag landing after it must not start the video again on its own.
-    if (loop === "off") {
-      pausedByViewer.current = true;
-      return;
-    }
     const next = index < playlist.length - 1 ? index + 1 : 0;
     if (index === playlist.length - 1 && canLoadMore) {
       void loadMoreAndAdvance();
@@ -2956,7 +2947,6 @@ function Player({
       );
       setCurrentTime(imageElapsed.current);
       if (imageElapsed.current < imageDurationSeconds) return;
-      if (loop === "off" && index === playlist.length - 1) return;
       if (playlist.length <= 1 && loop === "one") {
         imageElapsed.current = 0;
         setCurrentTime(0);
@@ -2969,7 +2959,6 @@ function Player({
         return;
       }
       setIndex((current) => {
-        if (loop === "off" && current === playlist.length - 1) return current;
         return (current + 1) % playlist.length;
       });
     }, IMAGE_PROGRESS_TICK);
@@ -4448,11 +4437,7 @@ function Player({
               </ControlButton>
               <ControlButton
                 shortcut="L"
-                className={
-                  loop === "off"
-                    ? "transport-button loop-button"
-                    : "transport-button loop-button on"
-                }
+                className="transport-button loop-button on"
                 onClick={cycleLoop}
                 aria-label={LOOP_LABELS[loop]}
               >
