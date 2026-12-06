@@ -557,6 +557,36 @@ fn trash_outcome(
     Ok(name)
 }
 
+/// What the search field should show for this launch, without doing the
+/// search: the window can paint it the moment it renders, so the viewer sees
+/// the launch took, while `launch_intent` is still reading the disk.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchPreview {
+    query: String,
+    addon_search: Option<addons::AddonSearchLaunch>,
+}
+
+#[tauri::command]
+fn launch_preview(launched: State<'_, LaunchRequest>) -> Option<LaunchPreview> {
+    match launched.0.as_ref().ok()? {
+        launch::LaunchIntent::Empty => None,
+        launch::LaunchIntent::AddonSearch(search) => Some(LaunchPreview {
+            query: search.query.clone(),
+            addon_search: Some(search.clone()),
+        }),
+        launch::LaunchIntent::Media(path) => {
+            // Only folder and file launches speak `path:`; a playlist has no
+            // query, matching what `launch_page` reports.
+            (path.is_dir() || search::is_supported_media(path, search::MediaType::Both))
+                .then(|| LaunchPreview {
+                    query: query_for_location(path),
+                    addon_search: None,
+                })
+        }
+    }
+}
+
 /// What Toka was launched with, ready for the normal player or search flow.
 #[tauri::command]
 async fn launch_intent(
@@ -1587,6 +1617,7 @@ pub fn run() {
         set_search_log_settings,
         index_state,
         launch_intent,
+        launch_preview,
         open_folder,
         open_file,
         video_thumbnail,
@@ -1626,6 +1657,7 @@ pub fn run() {
                 add_index_folder,
                 remove_index_folder,
                 launch_intent,
+                launch_preview,
                 open_folder,
                 open_file,
                 video_thumbnail,
@@ -1675,6 +1707,7 @@ pub fn run() {
         add_index_folder,
         remove_index_folder,
         launch_intent,
+        launch_preview,
         open_folder,
         open_file,
         video_thumbnail,
@@ -1706,6 +1739,7 @@ pub fn run() {
         set_search_log_settings,
         index_state,
         launch_intent,
+        launch_preview,
         open_folder,
         open_file,
         video_thumbnail,
@@ -1737,6 +1771,7 @@ pub fn run() {
         set_search_log_settings,
         index_state,
         launch_intent,
+        launch_preview,
         open_folder,
         open_file,
         video_thumbnail,

@@ -17,6 +17,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   addIndexFolder,
   launchIntent,
+  launchPreview,
   loadNativeVideo,
   nativePlaybackState,
   nativeSubtitleTracks,
@@ -1103,6 +1104,12 @@ const SEARCH_SHORTCUT = "Ctrl+K";
 // free on the search screen: the player never sees it, and the browser's
 // "save page" has nothing to save in an app window.
 const SORT_FIELD_SHORTCUT = "Ctrl+S";
+// Starting a second Toka pauses the one that started it, which has no handle
+// on the player: the player listens for this event instead.
+const PAUSE_FOR_NEW_WINDOW = "toka:pause-for-new-window";
+const NEW_WINDOW_EFFECT = "New Toka window";
+const pauseForNewWindow = () =>
+  window.dispatchEvent(new Event(PAUSE_FOR_NEW_WINDOW));
 const SORT_DIRECTION_SHORTCUT = "Ctrl+Shift+S";
 
 export const THUMBNAIL_SIZE_DEFAULT = 180;
@@ -1822,6 +1829,15 @@ function Player({
     const generation = addonVideoGeneration.current;
     setAddonBusy(true);
     setAddonError(undefined);
+    if (
+      addonMenu.actions.some(
+        (action) =>
+          action.addonId === addonId &&
+          action.actionId === actionId &&
+          action.effects.includes(NEW_WINDOW_EFFECT),
+      )
+    )
+      pauseForNewWindow();
     try {
       await runAddonAction(resultId, addonId, actionId);
       if (addonVideoGeneration.current !== generation) return;
@@ -1853,6 +1869,7 @@ function Player({
   const [folderError, setFolderError] = useState<string>();
   const openFolder = async () => {
     setFolderError(undefined);
+    pauseForNewWindow();
     try {
       await openFolderInNewWindow(video.id);
     } catch (reason) {
@@ -1882,6 +1899,7 @@ function Player({
   const openParentFolder = async () => {
     const requested = video.id;
     setParentFolderError(undefined);
+    pauseForNewWindow();
     try {
       await openParentFolderInNewWindow(requested);
     } catch (reason) {
@@ -2373,6 +2391,18 @@ function Player({
 
   // A click on the picture does what the play button does, as in most players.
   const togglePlayback = () => (playingBack ? pause() : play());
+  // Another Toka is about to take the viewer's attention: stop this one.
+  const pauseIfPlayingRef = useRef(() => {});
+  useEffect(() => {
+    pauseIfPlayingRef.current = () => {
+      if (playingBack) pause();
+    };
+  });
+  useEffect(() => {
+    const onPause = () => pauseIfPlayingRef.current();
+    window.addEventListener(PAUSE_FOR_NEW_WINDOW, onPause);
+    return () => window.removeEventListener(PAUSE_FOR_NEW_WINDOW, onPause);
+  }, []);
   // Linux paints the picture in a native surface above the page, where a
   // click can stop before it reaches the player. The backend forwards that
   // click as an event so it still runs the toggle above.
@@ -4898,6 +4928,7 @@ export default function App() {
   // from inside the first.
   const startNewWindow = async () => {
     setError(undefined);
+    pauseForNewWindow();
     try {
       await openNewWindow();
     } catch (reason) {
@@ -5306,6 +5337,18 @@ export default function App() {
   // result list, ready to browse, without inventing a second search path.
   useEffect(() => {
     let cancelled = false;
+    // Fill the search field before the search finishes, so the viewer sees at
+    // once that the launch worked. A search typed meanwhile wins.
+    void launchPreview()
+      .then((preview) => {
+        if (cancelled || !preview || requestNumber.current) return;
+        setQuery((current) => current || preview.query);
+        if (preview.addonSearch) {
+          setFields(preview.addonSearch.fields);
+          setMediaType(preview.addonSearch.mediaType);
+        }
+      })
+      .catch(() => {});
     void Promise.allSettled([
       launchIntent(),
       indexState(),

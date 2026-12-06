@@ -14,6 +14,7 @@ import {
   externalPlayers,
   indexState,
   launchIntent,
+  launchPreview,
   matchingAddonActions,
   searchLogSettings,
 } from "./api";
@@ -71,6 +72,7 @@ vi.mock("./api", async (importOriginal) => ({
     Promise.resolve({ supported: false, revision: 0, folders: [] }),
   ),
   launchIntent: vi.fn(() => Promise.resolve(null)),
+  launchPreview: vi.fn(() => Promise.resolve(null)),
   matchingAddonActions: vi.fn(() =>
     Promise.resolve({ actions: [], errors: [] }),
   ),
@@ -84,6 +86,7 @@ const listenMock = vi.mocked(listen);
 const externalPlayersMock = vi.mocked(externalPlayers);
 const indexStateMock = vi.mocked(indexState);
 const launchIntentMock = vi.mocked(launchIntent);
+const launchPreviewMock = vi.mocked(launchPreview);
 const matchingAddonActionsMock = vi.mocked(matchingAddonActions);
 const searchLogSettingsMock = vi.mocked(searchLogSettings);
 const convertFileSrcMock = vi.mocked(convertFileSrc);
@@ -126,6 +129,7 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue({ supported: false, revision: 0, folders: [] });
   launchIntentMock.mockReset().mockResolvedValue(null);
+  launchPreviewMock.mockReset().mockResolvedValue(null);
   matchingAddonActionsMock
     .mockReset()
     .mockResolvedValue({ actions: [], errors: [] });
@@ -419,6 +423,43 @@ test("leaves configured search folder setup with Escape", async () => {
   expect(
     screen.queryByRole("heading", { name: "Choose where Toka searches" }),
   ).not.toBeInTheDocument();
+});
+
+test("fills the search field from the launch before its results arrive", async () => {
+  launchPreviewMock.mockResolvedValue({ query: "@sometiktoker" });
+  launchIntentMock.mockReturnValue(new Promise(() => {}));
+
+  render(<App />);
+
+  expect(await screen.findByDisplayValue("@sometiktoker")).toBeVisible();
+});
+
+test("pauses the playing video when Ctrl+Shift+N opens a new window", async () => {
+  invokeMock
+    .mockResolvedValueOnce({
+      query: "clip",
+      page: 1,
+      pageSize: 24,
+      totalResults: 1,
+      totalPages: 1,
+      results: [{ id: "video-1", fileName: "clip.mp4", extension: "mp4" }],
+    })
+    .mockResolvedValueOnce({ filePath: "/Videos/clip.mp4" });
+  const user = userEvent.setup();
+  render(<App />);
+  await user.type(screen.getByRole("searchbox"), "clip{Enter}");
+  await user.click(
+    await screen.findByRole("button", { name: "Play clip.mp4" }),
+  );
+  const video = (await screen.findByLabelText(
+    "Playing clip.mp4",
+  )) as HTMLVideoElement;
+  fireEvent.loadedMetadata(video);
+  await screen.findByRole("button", { name: "Pause" });
+
+  fireEvent.keyDown(window, { key: "N", ctrlKey: true, shiftKey: true });
+
+  expect(await screen.findByRole("button", { name: "Play" })).toBeVisible();
 });
 
 test("opens an add-on launch as an exact search result list", async () => {
