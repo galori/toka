@@ -4771,6 +4771,7 @@ export default function App() {
       return;
     const loadedPages = page.page;
     if (loadedPages >= page.totalPages) return;
+    const generation = requestNumber.current;
     setLoadingMore(true);
     try {
       const next = await searchVideos(
@@ -4791,7 +4792,8 @@ export default function App() {
           : current,
       );
     } catch (reason) {
-      setError(errorMessage(reason));
+      // A search cleared or replaced meanwhile must not bring an error back.
+      if (generation === requestNumber.current) setError(errorMessage(reason));
     } finally {
       setLoadingMore(false);
     }
