@@ -1089,7 +1089,7 @@ impl OwnedSupervisor {
             let root = path.clone();
             // The first finished scan thumbnails the whole folder; a later
             // repair scan only does when it found something new, so a large
-            // unchanged library is not walked again every few minutes.
+            // unchanged library is not walked again every repair scan.
             let mut first_scan = true;
             match OwnedIndexWatcher::start_with_progress(
                 &self.database,

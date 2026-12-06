@@ -37,7 +37,9 @@ export class ThumbnailQueue {
 
     const pending = this.pending.get(resultId);
     if (pending) {
-      this.interest.set(resultId, (this.interest.get(resultId) ?? 0) + 1);
+      // Interest only matters while the job is still queued.
+      const waiting = this.interest.get(resultId);
+      if (waiting !== undefined) this.interest.set(resultId, waiting + 1);
       return pending;
     }
 

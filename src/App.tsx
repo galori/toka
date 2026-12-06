@@ -350,6 +350,9 @@ function VideoThumbnail({
     // if the viewer scrolls away before it starts: otherwise a long scroll
     // through a big library queues a thumbnail for every tile it passed.
     let requested = false;
+    // Whether this tile already gave up its place in the queue, which it may
+    // do once: a second release would take another tile's place.
+    let released = false;
     let request = 0;
     const observer = new IntersectionObserver(
       (entries) => {
@@ -367,10 +370,14 @@ function VideoThumbnail({
             .finally(() => {
               if (current === request) setThumbnailLoading(false);
             });
-        } else if (!visible && requested && thumbnailQueue.cancel(video.id)) {
-          requested = false;
-          request += 1;
-          setThumbnailLoading(false);
+        } else if (!visible && requested && !released) {
+          if (thumbnailQueue.cancel(video.id)) {
+            requested = false;
+            request += 1;
+            setThumbnailLoading(false);
+          } else {
+            released = true;
+          }
         }
       },
       { rootMargin: "1000px" },
@@ -379,7 +386,7 @@ function VideoThumbnail({
     return () => {
       observer.disconnect();
       request += 1;
-      if (requested) thumbnailQueue.cancel(video.id);
+      if (requested && !released) thumbnailQueue.cancel(video.id);
     };
   }, [thumbnailPath, video.id]);
 

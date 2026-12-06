@@ -20,7 +20,7 @@ pub const PAGE_SIZE: usize = 24;
 /// It is long because a shuffled playlist only asks for page two once the
 /// first page of videos has finished playing, which can be hours later.
 const SNAPSHOT_TTL: Duration = Duration::from_secs(4 * 60 * 60);
-const MAX_SNAPSHOTS: usize = 32;
+const MAX_SNAPSHOTS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]

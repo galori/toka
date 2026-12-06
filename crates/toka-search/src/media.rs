@@ -123,8 +123,8 @@ const MAX_PROBE_FAILURES: usize = 500_000;
 /// Videos whose probe already failed, keyed by path, size, and mtime, so a
 /// corrupt file is probed once per lifetime instead of once per pass — but
 /// a changed file is probed again. Bounded, so tagging churn cannot grow it
-/// without limit: past `MAX_PROBE_FAILURES` entries half of them are
-/// dropped. The cap is far above a plausible number of broken videos, since
+/// without limit: past `MAX_PROBE_FAILURES` entries an arbitrary half of
+/// them is dropped (not the oldest: the set keeps no order). The cap is far above a plausible number of broken videos, since
 /// a set that clears while a large library has that many failures sends the
 /// backfill into an endless re-probe loop. Shared by the enrichment
 /// worker and the supervisor's backfill: the backfill must not re-enqueue
@@ -233,7 +233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn probe_failures_keep_recent_entries_when_the_cap_is_reached() {
+    fn probe_failures_stay_bounded_and_keep_the_newest_insert() {
         let failures = ProbeFailures {
             cap: Some(10),
             ..Default::default()
@@ -245,7 +245,7 @@ mod tests {
         let kept = (0..25)
             .filter(|index| failures.contains(Path::new(&format!("/v/{index}.mp4")), 1, when))
             .count();
-        assert!(kept >= 5 && kept <= 10, "kept {kept}");
+        assert!((5..=10).contains(&kept), "kept {kept}");
         assert!(failures.contains(Path::new("/v/24.mp4"), 1, when));
     }
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -2541,7 +2541,7 @@ impl OwnedIndex {
         // Folders that could not be listed in full. One unreadable folder or
         // a file that vanishes mid-scan must not fail a whole library scan,
         // so these keep their previously indexed rows instead.
-        let mut incomplete_dirs: Vec<PathBuf> = Vec::new();
+        let mut incomplete_dirs: Vec<(PathBuf, bool)> = Vec::new();
 
         while let Some(directory) = pending.pop_front() {
             if cancel.load(Ordering::Relaxed) {
@@ -2555,7 +2555,7 @@ impl OwnedIndex {
                 Ok(false) => {}
                 Err(_) => {
                     progress.read_failures = progress.read_failures.saturating_add(1);
-                    incomplete_dirs.push(directory.clone());
+                    incomplete_dirs.push((directory.clone(), true));
                     continue;
                 }
             }
@@ -2573,7 +2573,7 @@ impl OwnedIndex {
                 Ok(entries) => entries,
                 Err(_) => {
                     progress.read_failures = progress.read_failures.saturating_add(1);
-                    incomplete_dirs.push(directory.clone());
+                    incomplete_dirs.push((directory.clone(), true));
                     progress.touch();
                     on_progress(&progress);
                     continue;
@@ -2586,7 +2586,7 @@ impl OwnedIndex {
                     Ok(entry) => entry,
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
-                        incomplete_dirs.push(directory.clone());
+                        incomplete_dirs.push((directory.clone(), true));
                         progress.touch();
                         on_progress(&progress);
                         continue;
@@ -2607,7 +2607,7 @@ impl OwnedIndex {
                     Ok(false) => {}
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
-                        incomplete_dirs.push(directory.clone());
+                        incomplete_dirs.push((path.clone(), true));
                         continue;
                     }
                 }
@@ -2615,7 +2615,7 @@ impl OwnedIndex {
                     Ok(file_type) => file_type,
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
-                        incomplete_dirs.push(directory.clone());
+                        incomplete_dirs.push((path.clone(), true));
                         progress.current_file = Some(path);
                         progress.touch();
                         on_progress(&progress);
@@ -2648,7 +2648,7 @@ impl OwnedIndex {
                     Ok(metadata) => metadata,
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
-                        incomplete_dirs.push(directory.clone());
+                        incomplete_dirs.push((path.clone(), false));
                         progress.touch();
                         on_progress(&progress);
                         continue;
@@ -2660,9 +2660,9 @@ impl OwnedIndex {
                     on_progress(&progress);
                     continue;
                 }
-                let Some(file) = IndexedFile::read(path, metadata) else {
+                let Some(file) = IndexedFile::read(path.clone(), metadata) else {
                     progress.read_failures = progress.read_failures.saturating_add(1);
-                    incomplete_dirs.push(directory.clone());
+                    incomplete_dirs.push((path, false));
                     progress.touch();
                     on_progress(&progress);
                     continue;
@@ -2687,7 +2687,7 @@ impl OwnedIndex {
 
         // Only an unreadable root fails the scan: nothing under it can be
         // trusted. Anything else is skipped and its rows are kept.
-        if incomplete_dirs.iter().any(|dir| dir == root) && progress.folders_scanned == 0 {
+        if incomplete_dirs.iter().any(|(dir, _)| dir == root) && progress.folders_scanned == 0 {
             let error = OwnedIndexError::IncompleteScan {
                 path: root.display().to_string(),
                 failures: progress.read_failures,
@@ -2886,7 +2886,7 @@ impl OwnedIndex {
         &mut self,
         generation: i64,
         progress: &mut ScanProgress,
-        incomplete_dirs: &[PathBuf],
+        incomplete_dirs: &[(PathBuf, bool)],
     ) -> Result<(), OwnedIndexError> {
         progress.phase = ScanPhase::Ready;
         progress.current_folder = None;
@@ -2894,17 +2894,24 @@ impl OwnedIndex {
         progress.error = None;
         progress.touch();
         let transaction = write_transaction(&mut self.connection)?;
-        for dir in incomplete_dirs {
-            // Rows under a folder that could not be read in full were not
-            // seen this scan; keep them rather than treat them as deleted.
-            let (_, low, high) = path_subtree_bounds(dir);
+        for (path, whole_subtree) in incomplete_dirs {
+            // Rows under a folder that could not be listed, or the one file
+            // that could not be read, were not seen this scan; keep exactly
+            // those rather than treat them as deleted.
+            let (exact, low, high) = path_subtree_bounds(path);
+            let (low, high) = if *whole_subtree {
+                (low, high)
+            } else {
+                (exact.clone(), exact.clone())
+            };
             transaction.execute(
                 "UPDATE root_files SET scan_generation = ?2
                  WHERE root_id = ?1 AND scan_generation != ?2
                    AND file_id IN (
-                       SELECT id FROM files WHERE path >= ?3 AND path < ?4
+                       SELECT id FROM files
+                       WHERE path = ?5 OR (path >= ?3 AND path < ?4)
                    )",
-                params![progress.root_id, generation, low, high],
+                params![progress.root_id, generation, low, high, exact],
             )?;
         }
         transaction.execute(
