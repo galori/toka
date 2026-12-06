@@ -61,6 +61,7 @@ fn ts_command_for_binary(
         .args(arguments)
         .env("HOME", home)
         .env("XDG_DATA_HOME", data_home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
         .env("TMPDIR", &scratch)
         // The daemon lock follows the runtime dir, so point it at scratch
         // too: no test may lock (or create files) in the real one.
@@ -720,6 +721,7 @@ fn run_ts_with_raw_envs(
         .args(arguments)
         .env("HOME", home)
         .env("XDG_DATA_HOME", data_home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
         .env("TMPDIR", tmpdir)
         .env_remove("TS_FIXTURE_VIDEOS")
         .stdout(Stdio::piped())
@@ -1027,6 +1029,7 @@ fn run_at_os(home: &ScratchHome, arguments: &[OsString]) -> Output {
         .args(arguments)
         .env("HOME", home.home.path())
         .env("XDG_DATA_HOME", &home.data_home)
+        .env("XDG_CACHE_HOME", home.home.path().join("cache"))
         .env("TMPDIR", &scratch)
         .env("TOKA_RUNTIME_DIR", scratch.join("runtime"));
     command.env_remove("TS_FIXTURE_VIDEOS");
@@ -1521,7 +1524,13 @@ fn run_at_in(home: &ScratchHome, cwd: &Path, arguments: &[&str]) -> Output {
 fn thumbnail_cache_dir(home: &Path) -> PathBuf {
     use toka_search::service::{Host, SystemHost};
     let uid = SystemHost::for_query().map(|host| host.uid()).unwrap_or(0);
-    home.join("tmp").join(format!(
+    // `dirs::cache_dir`: `$XDG_CACHE_HOME` on Linux (the harness points it
+    // at `<home>/cache`), `~/Library/Caches` on macOS.
+    #[cfg(target_os = "macos")]
+    let cache_home = home.join("Library").join("Caches");
+    #[cfg(not(target_os = "macos"))]
+    let cache_home = home.join("cache");
+    cache_home.join(format!(
         "{}-{uid}",
         toka_search::config::THUMBNAIL_CACHE_DIR_NAME
     ))

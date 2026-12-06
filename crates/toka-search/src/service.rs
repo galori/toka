@@ -279,6 +279,7 @@ pub fn reset_data_paths() -> Result<Vec<crate::reset::ResetTarget>, String> {
         paths.push(ResetTarget::file(log));
     }
     paths.push(ResetTarget::dir(crate::thumbnails::cache_output_root()));
+    paths.push(ResetTarget::dir(crate::thumbnails::temp_cache_output_root()));
     paths.push(ResetTarget::dir(
         crate::thumbnails::legacy_cache_output_root(),
     ));
