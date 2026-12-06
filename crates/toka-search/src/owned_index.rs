@@ -1583,7 +1583,17 @@ impl OwnedIndexWatcher {
         let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |event| {
             let _ = event_sender.send(event);
         })?;
-        watcher.watch(&root, RecursiveMode::Recursive)?;
+        // A failed watch (on Linux, usually `fs.inotify.max_user_watches`
+        // being smaller than the number of folders) must not stop indexing:
+        // the scan still runs, and the periodic repair scan picks up changes
+        // the watcher cannot report.
+        if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+            eprintln!(
+                "Toka could not watch all of {} for changes ({error}); it will rescan it every {} minutes instead. On Linux, raise fs.inotify.max_user_watches to watch every folder live.",
+                root.display(),
+                REPAIR_SCAN_INTERVAL.as_secs() / 60
+            );
+        }
         Self::spawn_with_events(index, root_id, root, event_receiver, watcher, on_progress)
     }
 

@@ -118,16 +118,22 @@ pub(crate) fn video_paths(folder: &Path) -> Vec<PathBuf> {
     videos
 }
 
+const MAX_PROBE_FAILURES: usize = 500_000;
+
 /// Videos whose probe already failed, keyed by path, size, and mtime, so a
 /// corrupt file is probed once per lifetime instead of once per pass — but
-/// a changed file is probed again. Bounded: past ten thousand entries the
-/// set clears and every failure gets one more probe, which caps tagging
-/// churn at the cost of an occasional re-probe. Shared by the enrichment
+/// a changed file is probed again. Bounded, so tagging churn cannot grow it
+/// without limit: past `MAX_PROBE_FAILURES` entries half of them are
+/// dropped. The cap is far above a plausible number of broken videos, since
+/// a set that clears while a large library has that many failures sends the
+/// backfill into an endless re-probe loop. Shared by the enrichment
 /// worker and the supervisor's backfill: the backfill must not re-enqueue
 /// folders whose videos all failed, or the queue would never drain and the
 /// daemon would never report idle.
 #[derive(Debug, Default)]
 pub(crate) struct ProbeFailures {
+    #[cfg(test)]
+    cap: Option<usize>,
     failed: Mutex<HashSet<(PathBuf, u64, SystemTime)>>,
 }
 
@@ -141,8 +147,16 @@ impl ProbeFailures {
 
     fn insert(&self, path: &Path, size: u64, modified: SystemTime) {
         let mut failed = self.failed.lock().unwrap();
-        if failed.len() >= 10_000 {
-            failed.clear();
+        #[cfg(test)]
+        let cap = self.cap.unwrap_or(MAX_PROBE_FAILURES);
+        #[cfg(not(test))]
+        let cap = MAX_PROBE_FAILURES;
+        if failed.len() >= cap {
+            let keep = cap / 2;
+            let drop: Vec<_> = failed.iter().skip(keep).cloned().collect();
+            for key in drop {
+                failed.remove(&key);
+            }
         }
         failed.insert((path.to_path_buf(), size, modified));
     }
@@ -217,6 +231,23 @@ pub(crate) fn command_error(output: &std::process::Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_failures_keep_recent_entries_when_the_cap_is_reached() {
+        let failures = ProbeFailures {
+            cap: Some(10),
+            ..Default::default()
+        };
+        let when = SystemTime::UNIX_EPOCH;
+        for index in 0..25 {
+            failures.insert(Path::new(&format!("/v/{index}.mp4")), 1, when);
+        }
+        let kept = (0..25)
+            .filter(|index| failures.contains(Path::new(&format!("/v/{index}.mp4")), 1, when))
+            .count();
+        assert!(kept >= 5 && kept <= 10, "kept {kept}");
+        assert!(failures.contains(Path::new("/v/24.mp4"), 1, when));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
