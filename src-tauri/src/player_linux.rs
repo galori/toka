@@ -1327,8 +1327,8 @@ fn rgb_from_rgba(color: [u8; 4]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        checked_speed, gdk_backend_to_force, load, mount_video_over_web_view, mount_web_view_over_video, rgb_from_rgba,
-        state, subtitle_label, NativePlayer,
+        checked_speed, gdk_backend_to_force, load, mount_video_over_web_view,
+        mount_web_view_over_video, rgb_from_rgba, state, subtitle_label, NativePlayer,
     };
     use gtk::prelude::*;
     use std::ffi::OsStr;
