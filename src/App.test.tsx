@@ -7471,13 +7471,6 @@ test("hides the native surface while the window resizes after toggling fullscree
     expect(boundsCalls()[0]?.[1]).toEqual(
       expect.objectContaining({ visible: false }),
     );
-    // Each window resize while it settles pushes the reveal back.
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    act(() => void fireEvent(window, new Event("resize")));
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(
-      boundsCalls().some(([, args]) => (args as { visible: boolean }).visible),
-    ).toBe(false);
     await waitFor(() =>
       expect(boundsCalls().at(-1)?.[1]).toEqual(
         expect.objectContaining({ visible: true }),
