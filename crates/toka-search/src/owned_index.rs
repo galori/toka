@@ -2505,6 +2505,10 @@ impl OwnedIndex {
         on_progress(&progress);
         let mut pending = VecDeque::from([root.to_path_buf()]);
         let mut batch = Vec::with_capacity(batch_size);
+        // Folders that could not be listed in full. One unreadable folder or
+        // a file that vanishes mid-scan must not fail a whole library scan,
+        // so these keep their previously indexed rows instead.
+        let mut incomplete_dirs: Vec<PathBuf> = Vec::new();
 
         while let Some(directory) = pending.pop_front() {
             if cancel.load(Ordering::Relaxed) {
@@ -2518,6 +2522,7 @@ impl OwnedIndex {
                 Ok(false) => {}
                 Err(_) => {
                     progress.read_failures = progress.read_failures.saturating_add(1);
+                    incomplete_dirs.push(directory.clone());
                     continue;
                 }
             }
@@ -2535,6 +2540,7 @@ impl OwnedIndex {
                 Ok(entries) => entries,
                 Err(_) => {
                     progress.read_failures = progress.read_failures.saturating_add(1);
+                    incomplete_dirs.push(directory.clone());
                     progress.touch();
                     on_progress(&progress);
                     continue;
@@ -2547,6 +2553,7 @@ impl OwnedIndex {
                     Ok(entry) => entry,
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
+                        incomplete_dirs.push(directory.clone());
                         progress.touch();
                         on_progress(&progress);
                         continue;
@@ -2567,6 +2574,7 @@ impl OwnedIndex {
                     Ok(false) => {}
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
+                        incomplete_dirs.push(directory.clone());
                         continue;
                     }
                 }
@@ -2574,6 +2582,7 @@ impl OwnedIndex {
                     Ok(file_type) => file_type,
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
+                        incomplete_dirs.push(directory.clone());
                         progress.current_file = Some(path);
                         progress.touch();
                         on_progress(&progress);
@@ -2606,6 +2615,7 @@ impl OwnedIndex {
                     Ok(metadata) => metadata,
                     Err(_) => {
                         progress.read_failures = progress.read_failures.saturating_add(1);
+                        incomplete_dirs.push(directory.clone());
                         progress.touch();
                         on_progress(&progress);
                         continue;
@@ -2619,6 +2629,7 @@ impl OwnedIndex {
                 }
                 let Some(file) = IndexedFile::read(path, metadata) else {
                     progress.read_failures = progress.read_failures.saturating_add(1);
+                        incomplete_dirs.push(directory.clone());
                     progress.touch();
                     on_progress(&progress);
                     continue;
@@ -2641,7 +2652,9 @@ impl OwnedIndex {
             on_progress(&progress);
         }
 
-        if progress.read_failures > 0 {
+        // Only an unreadable root fails the scan: nothing under it can be
+        // trusted. Anything else is skipped and its rows are kept.
+        if incomplete_dirs.iter().any(|dir| dir == root) && progress.folders_scanned == 0 {
             let error = OwnedIndexError::IncompleteScan {
                 path: root.display().to_string(),
                 failures: progress.read_failures,
@@ -2651,7 +2664,9 @@ impl OwnedIndex {
             return Err(error);
         }
 
-        self.finish_successful_scan(generation, &mut progress)?;
+        incomplete_dirs.sort();
+        incomplete_dirs.dedup();
+        self.finish_successful_scan(generation, &mut progress, &incomplete_dirs)?;
         on_progress(&progress);
         Ok(progress)
     }
@@ -2827,6 +2842,7 @@ impl OwnedIndex {
         &mut self,
         generation: i64,
         progress: &mut ScanProgress,
+        incomplete_dirs: &[PathBuf],
     ) -> Result<(), OwnedIndexError> {
         progress.phase = ScanPhase::Ready;
         progress.current_folder = None;
@@ -2834,6 +2850,22 @@ impl OwnedIndex {
         progress.error = None;
         progress.touch();
         let transaction = write_transaction(&mut self.connection)?;
+        for dir in incomplete_dirs {
+            // Rows under a folder that could not be read in full were not
+            // seen this scan; keep them rather than treat them as deleted.
+            let mut low = path_bytes(dir);
+            low.push(b'/');
+            let mut high = path_bytes(dir);
+            high.push(b'0');
+            transaction.execute(
+                "UPDATE root_files SET scan_generation = ?2
+                 WHERE root_id = ?1 AND scan_generation != ?2
+                   AND file_id IN (
+                       SELECT id FROM files WHERE path >= ?3 AND path < ?4
+                   )",
+                params![progress.root_id, generation, low, high],
+            )?;
+        }
         transaction.execute(
             "DELETE FROM root_files
              WHERE root_id = ?1 AND scan_generation != ?2",
@@ -4383,6 +4415,47 @@ mod tests {
         let failed = index.scan_progress("root").unwrap().unwrap();
         assert_eq!(failed.phase, ScanPhase::Error);
         assert_eq!(failed.read_failures, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_does_not_fail_the_scan_or_drop_its_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("media");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let root = root.canonicalize().unwrap();
+        let locked = root.join("locked");
+        let open_clip = root.join("open.mp4");
+        let locked_clip = locked.join("kept.mp4");
+        let gone_clip = root.join("gone.mp4");
+        for clip in [&open_clip, &locked_clip, &gone_clip] {
+            std::fs::write(clip, b"clip").unwrap();
+        }
+        let mut index = OwnedIndex::open(&directory.path().join("index.sqlite3")).unwrap();
+        index.insert_root("root", &root).unwrap();
+        index.scan_root("root", &root, |_| {}).unwrap();
+        std::fs::remove_file(&gone_clip).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+
+        let result = index.scan_root("root", &root, |_| {});
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as a user that ignores permissions
+        }
+        result.unwrap();
+        assert_eq!(
+            indexed_display_paths(&index),
+            BTreeSet::from([
+                open_clip.to_string_lossy().into_owned(),
+                locked_clip.to_string_lossy().into_owned(),
+            ])
+        );
+        let progress = index.scan_progress("root").unwrap().unwrap();
+        assert_eq!(progress.phase, ScanPhase::Ready);
     }
 
     #[test]
