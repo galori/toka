@@ -8261,6 +8261,50 @@ test("opens the current video's add-ons and runs one from Ctrl+Shift+A", async (
       actionId: "creator-profile",
     }),
   );
+
+  fireEvent.keyDown(addons, { key: "a", ctrlKey: true, shiftKey: true });
+  const numbered = await screen.findByRole("menuitem", {
+    name: /Tiktok profile/,
+  });
+  expect(numbered).toHaveAttribute("aria-keyshortcuts", "2");
+  expect(screen.getByRole("menuitem", { name: /Toka search/ })).toHaveAttribute(
+    "aria-keyshortcuts",
+    "1",
+  );
+  invokeMock.mockClear();
+  fireEvent.keyDown(window, { key: "3" });
+  fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+  fireEvent.keyDown(window, { key: "1", shiftKey: true });
+  expect(invokeMock).not.toHaveBeenCalledWith(
+    "run_addon_action",
+    expect.anything(),
+  );
+  fireEvent.keyDown(window, { key: "1" });
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith("run_addon_action", {
+      resultId: "video-1",
+      addonId: "tiktok",
+      actionId: "creator-search",
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("menu", { name: "Add-ons" }),
+    ).not.toBeInTheDocument(),
+  );
+  fireEvent.keyDown(addons, { key: "a", ctrlKey: true, shiftKey: true });
+  const second = await screen.findByRole("menuitem", {
+    name: /Tiktok profile/,
+  });
+  invokeMock.mockClear();
+  fireEvent.keyDown(second, { key: "2" });
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith("run_addon_action", {
+      resultId: "video-1",
+      addonId: "tiktok",
+      actionId: "creator-profile",
+    }),
+  );
 });
 
 test("Tab cycles the add-on menu forward and Shift+Tab cycles it back", async () => {
