@@ -194,6 +194,17 @@ export function launchIntent(): Promise<LaunchIntent | null> {
   return invoke<LaunchIntent | null>("launch_intent");
 }
 
+// The search field's text for this launch, available before the search runs so
+// the window can show it at once.
+export type LaunchPreview = {
+  query: string;
+  addonSearch?: AddonSearch | null;
+};
+
+export function launchPreview(): Promise<LaunchPreview | null> {
+  return invoke<LaunchPreview | null>("launch_preview");
+}
+
 export function videoThumbnail(resultId: string): Promise<string> {
   return invoke<string>("video_thumbnail", { resultId });
 }

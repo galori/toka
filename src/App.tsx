@@ -17,6 +17,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   addIndexFolder,
   launchIntent,
+  launchPreview,
   loadNativeVideo,
   nativePlaybackState,
   nativeSubtitleTracks,
@@ -1103,6 +1104,12 @@ const SEARCH_SHORTCUT = "Ctrl+K";
 // free on the search screen: the player never sees it, and the browser's
 // "save page" has nothing to save in an app window.
 const SORT_FIELD_SHORTCUT = "Ctrl+S";
+// Starting a second Toka pauses the one that started it, which has no handle
+// on the player: the player listens for this event instead.
+const PAUSE_FOR_NEW_WINDOW = "toka:pause-for-new-window";
+const NEW_WINDOW_EFFECT = "New Toka window";
+const pauseForNewWindow = () =>
+  window.dispatchEvent(new Event(PAUSE_FOR_NEW_WINDOW));
 const SORT_DIRECTION_SHORTCUT = "Ctrl+Shift+S";
 
 export const THUMBNAIL_SIZE_DEFAULT = 180;
@@ -1852,8 +1859,16 @@ function Player({
     const generation = addonVideoGeneration.current;
     setAddonBusy(true);
     setAddonError(undefined);
+    const opensWindow = addonMenu.actions.some(
+      (action) =>
+        action.addonId === addonId &&
+        action.actionId === actionId &&
+        action.effects.includes(NEW_WINDOW_EFFECT),
+    );
     try {
       await runAddonAction(resultId, addonId, actionId);
+      // Only once the window really started: a failure leaves playback alone.
+      if (opensWindow) pauseForNewWindow();
       if (addonVideoGeneration.current !== generation) return;
       setAddonOpen(false);
       focusPlayerShell();
@@ -1885,6 +1900,7 @@ function Player({
     setFolderError(undefined);
     try {
       await openFolderInNewWindow(video.id);
+      pauseForNewWindow();
     } catch (reason) {
       setFolderError(errorMessage(reason));
     }
@@ -1914,6 +1930,7 @@ function Player({
     setParentFolderError(undefined);
     try {
       await openParentFolderInNewWindow(requested);
+      pauseForNewWindow();
     } catch (reason) {
       if (parentFolderVideo.current === requested)
         setParentFolderError(errorMessage(reason));
@@ -2152,8 +2169,12 @@ function Player({
             await setNativeSpeed(chosenSpeed.current);
           if (chosenVolume.current !== 100)
             await setNativeVolume(chosenVolume.current);
-          await setNativePaused(false);
-          if (active) setPlayingBack(true);
+          // A pause asked for while this loaded stands: start paused.
+          if (pausedByViewer.current) await setNativePaused(true);
+          else {
+            await setNativePaused(false);
+            if (active) setPlayingBack(true);
+          }
         }
         // A tag refresh that started after this effect owns the path now —
         // typically a folder tag that answered while its video was still
@@ -2403,6 +2424,22 @@ function Player({
 
   // A click on the picture does what the play button does, as in most players.
   const togglePlayback = () => (playingBack ? pause() : play());
+  // Another Toka is about to take the viewer's attention: stop this one.
+  const pauseIfPlayingRef = useRef(() => {});
+  useEffect(() => {
+    pauseIfPlayingRef.current = () => {
+      if (isImage) {
+        if (slideshowPlaying) setSlideshowPlaying(false);
+      } else if (playingBack) pause();
+      // Still loading: remember the pause so playback starts paused.
+      else pausedByViewer.current = true;
+    };
+  });
+  useEffect(() => {
+    const onPause = () => pauseIfPlayingRef.current();
+    window.addEventListener(PAUSE_FOR_NEW_WINDOW, onPause);
+    return () => window.removeEventListener(PAUSE_FOR_NEW_WINDOW, onPause);
+  }, []);
   // Linux paints the picture in a native surface above the page, where a
   // click can stop before it reaches the player. The backend forwards that
   // click as an event so it still runs the toggle above.
@@ -4716,6 +4753,10 @@ export default function App() {
     if (taggingAll) tagAllField.current?.focus();
   }, [taggingAll]);
   const requestNumber = useRef(0);
+  // Set once the viewer edits the query or its controls, so a late launch
+  // preview does not overwrite what they chose.
+  const viewerEdited = useRef(false);
+  const previewShown = useRef(false);
   const indexRefreshCheckRevision = useRef<number | undefined>(undefined);
   const [indexRefreshAvailable, setIndexRefreshAvailable] = useState(false);
   // State, not a ref: the results list unmounts for as long as a video plays,
@@ -4937,6 +4978,7 @@ export default function App() {
     setError(undefined);
     try {
       await openNewWindow();
+      pauseForNewWindow();
     } catch (reason) {
       setError(errorMessage(reason));
     }
@@ -4966,6 +5008,7 @@ export default function App() {
 
   const toggleField = (field: keyof SearchFields) => {
     if (onlySearchedField(field)) return;
+    viewerEdited.current = true;
     setFields((current) => ({ ...current, [field]: !current[field] }));
   };
 
@@ -5252,12 +5295,15 @@ export default function App() {
         return;
       if (event.key === "1") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("videos");
       } else if (event.key === "2") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("images");
       } else if (event.key === "3") {
         event.preventDefault();
+        viewerEdited.current = true;
         setMediaType("both");
       }
     };
@@ -5343,6 +5389,25 @@ export default function App() {
   // result list, ready to browse, without inventing a second search path.
   useEffect(() => {
     let cancelled = false;
+    // Fill the search field before the search finishes, so the viewer sees at
+    // once that the launch worked. A search typed meanwhile wins.
+    void launchPreview()
+      .then((preview) => {
+        if (
+          cancelled ||
+          !preview ||
+          requestNumber.current ||
+          viewerEdited.current
+        )
+          return;
+        setQuery(preview.query);
+        previewShown.current = true;
+        if (preview.addonSearch) {
+          setFields(preview.addonSearch.fields);
+          setMediaType(preview.addonSearch.mediaType);
+        }
+      })
+      .catch(() => {});
     void Promise.allSettled([
       launchIntent(),
       indexState(),
@@ -5375,7 +5440,16 @@ export default function App() {
       }
       // A viewer who got a search in first has asked for something newer than
       // the command line did, and keeps it.
-      if (!launchedPage?.results.length || requestNumber.current) return;
+      if (!launchedPage?.results.length || requestNumber.current) {
+        // The launch gave nothing to show, so the preview would name a search
+        // that never ran: take it back, unless the viewer has taken over.
+        if (previewShown.current && !viewerEdited.current) {
+          setQuery("");
+          setFields(DEFAULT_SEARCH_FIELDS);
+          setMediaType(DEFAULT_MEDIA_TYPE);
+        }
+        return;
+      }
       setPage(launchedPage);
       if (launched?.addonSearch) {
         searchedQuery.current = launched.addonSearch.query;
@@ -5919,7 +5993,10 @@ export default function App() {
             id="video-search"
             type="search"
             value={query}
-            onChange={(event) => setQuery(event.currentTarget.value)}
+            onChange={(event) => {
+              viewerEdited.current = true;
+              setQuery(event.currentTarget.value);
+            }}
             placeholder="Search videos…"
             autoComplete="off"
             aria-keyshortcuts={SEARCH_SHORTCUT}
@@ -5936,7 +6013,10 @@ export default function App() {
               className="clear-search"
               aria-label="Clear search"
               title="Clear search"
-              onClick={() => setQuery("")}
+              onClick={() => {
+                viewerEdited.current = true;
+                setQuery("");
+              }}
             >
               ×
             </button>
@@ -5975,7 +6055,10 @@ export default function App() {
               className="scope-toggle"
               aria-label={media.label}
               aria-pressed={mediaType === media.value}
-              onClick={() => setMediaType(media.value)}
+              onClick={() => {
+                viewerEdited.current = true;
+                setMediaType(media.value);
+              }}
             >
               <Label>{media.label}</Label>
             </ControlButton>
