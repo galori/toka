@@ -1279,7 +1279,10 @@ const HELP_SECTIONS: HelpSection[] = [
       { shortcut: "0 5 1", description: "Mute, half, or full volume" },
       { shortcut: "[ ]", description: "Rotate left or right" },
       { shortcut: "A", description: "Cycle aspect ratio" },
-      { shortcut: "L", description: "Toggle loop: all videos or current video" },
+      {
+        shortcut: "L",
+        description: "Toggle loop: all videos or current video",
+      },
       { shortcut: "P", description: "Show or hide the playlist" },
       { shortcut: "R", description: "Shuffle the playlist" },
       { shortcut: "D", description: "Change image display duration" },
@@ -4849,6 +4852,7 @@ export default function App() {
       return;
     const loadedPages = page.page;
     if (loadedPages >= page.totalPages) return;
+    const generation = requestNumber.current;
     setLoadingMore(true);
     try {
       const next = await searchVideos(
@@ -4869,7 +4873,8 @@ export default function App() {
           : current,
       );
     } catch (reason) {
-      setError(errorMessage(reason));
+      // A search cleared or replaced meanwhile must not bring an error back.
+      if (generation === requestNumber.current) setError(errorMessage(reason));
     } finally {
       setLoadingMore(false);
     }
@@ -6014,8 +6019,18 @@ export default function App() {
               aria-label="Clear search"
               title="Clear search"
               onClick={() => {
+                // Abandon any search in flight and go back to the home screen.
                 viewerEdited.current = true;
+                requestNumber.current += 1;
+                searchedQuery.current = undefined;
+                launchedResults.current = undefined;
                 setQuery("");
+                setLoading(false);
+                setError(undefined);
+                setPage(undefined);
+                setPlaying(undefined);
+                setAddonSearch(undefined);
+                searchField.current?.focus();
               }}
             >
               ×

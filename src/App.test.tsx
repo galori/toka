@@ -10471,3 +10471,77 @@ test("a native frame step rejected after a newer seek fails nothing", async () =
   expect(await screen.findByLabelText("Playing native.mkv")).toBeVisible();
   expect(screen.queryByText("This video could not be played")).toBeNull();
 });
+
+test("clearing the search returns to the home screen", async () => {
+  invokeMock.mockResolvedValueOnce({
+    query: "clip",
+    page: 1,
+    pageSize: 24,
+    totalResults: 1,
+    totalPages: 1,
+    results: [{ id: "video-1", fileName: "clip.mp4", extension: "mp4" }],
+  });
+  const user = userEvent.setup();
+  const { container } = render(<App />);
+  await user.type(screen.getByRole("searchbox"), "clip{Enter}");
+  await screen.findByRole("button", { name: "Play clip.mp4" });
+  expect(container.querySelector("main.initial")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(screen.getByRole("searchbox")).toHaveValue("");
+  expect(container.querySelector("main.initial")).not.toBeNull();
+});
+
+test("a pagination failure after clearing the search keeps the home screen", async () => {
+  let rejectMore: (reason: unknown) => void = () => {};
+  const callbacks: (() => void)[] = [];
+  invokeMock
+    .mockResolvedValueOnce({
+      query: "clip",
+      page: 1,
+      pageSize: 24,
+      totalResults: 25,
+      totalPages: 2,
+      results: [{ id: "first", fileName: "clip-1.mp4", extension: "mp4" }],
+    })
+    .mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        rejectMore = reject;
+      }),
+    );
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        if (target.classList.contains("load-more-marker")) {
+          callbacks.push(() =>
+            this.callback(
+              [{ isIntersecting: true } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            ),
+          );
+        }
+      }
+      disconnect() {}
+      unobserve() {}
+      takeRecords() {
+        return [];
+      }
+      root = null;
+      rootMargin = "0px";
+      thresholds = [];
+    },
+  );
+  const user = userEvent.setup();
+  const { container } = render(<App />);
+  await user.type(screen.getByRole("searchbox"), "clip{Enter}");
+  await screen.findByRole("button", { name: "Play clip-1.mp4" });
+  await waitFor(() => expect(callbacks.length).toBeGreaterThan(0));
+  act(() => callbacks[callbacks.length - 1]());
+  await user.click(screen.getByRole("button", { name: "Clear search" }));
+  await act(async () => {
+    rejectMore({ kind: "Provider", message: "late failure" });
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(container.querySelector("main.initial")).not.toBeNull();
+});
