@@ -26,6 +26,8 @@ use std::sync::Mutex;
 
 const SCHEMA_VERSION: i64 = 3;
 const REPAIR_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// The soonest a watcher error may trigger another full repair scan.
+const MISSED_EVENT_REPAIR_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// Media files committed per scan transaction.
 const SCAN_BATCH_SIZE: usize = 128;
 
@@ -290,6 +292,10 @@ pub struct ScanProgress {
     /// anything new worth thumbnailing.
     #[serde(skip)]
     pub files_changed: u64,
+    /// Whether the root was `ready` when this scan began, so a scan that
+    /// brings a root back online can announce it. Not persisted.
+    #[serde(skip)]
+    was_ready: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +328,7 @@ impl ScanProgress {
             scan_rate: 0.0,
             error: None,
             files_changed: 0,
+            was_ready: false,
         }
     }
 
@@ -1594,6 +1601,11 @@ impl OwnedIndexWatcher {
         // the scan still runs, and the periodic repair scan picks up changes
         // the watcher cannot report.
         if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+            // Release the folders it did manage to watch: holding part of
+            // the user's whole inotify budget starves other programs, and
+            // every later new folder would fail again and look like a
+            // missed event.
+            let _ = watcher.unwatch(&root);
             eprintln!(
                 "Toka could not watch all of {} for changes ({error}); it will rescan it every {} minutes instead. On Linux, raise fs.inotify.max_user_watches to watch every folder live.",
                 root.display(),
@@ -1701,6 +1713,13 @@ impl OwnedIndexWatcher {
                             }
                         }
                         Ok(Err(error)) => {
+                            // One failure per new folder is routine when the
+                            // watch limit is reached; a full rescan for each
+                            // would re-walk the library for every folder an
+                            // unpacked archive creates.
+                            if last_repair_scan.elapsed() < MISSED_EVENT_REPAIR_COOLDOWN {
+                                continue;
+                            }
                             eprintln!("Toka's folder watcher missed an event: {error}");
                             repair_root(
                                 &mut index,
@@ -2696,9 +2715,17 @@ impl OwnedIndex {
         root_id: &str,
         root: &Path,
     ) -> Result<(i64, ScanProgress), OwnedIndexError> {
-        let progress = ScanProgress::new(root_id);
+        let mut progress = ScanProgress::new(root_id);
         let root_bytes = path_bytes(root);
         let transaction = write_transaction(&mut self.connection)?;
+        progress.was_ready = transaction
+            .query_row(
+                "SELECT state = 'ready' FROM roots WHERE id = ?1",
+                [root_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         // Update-only: a scan must never resurrect a root that was removed
         // after the caller read the roots table.
         let changed = transaction.execute(
@@ -2743,6 +2770,7 @@ impl OwnedIndex {
         let transaction = write_transaction(&mut self.connection)?;
         let mut videos = 0u64;
         let mut images = 0u64;
+        let mut rows_changed = 0usize;
         for file in batch.drain(..) {
             let changed_rows = transaction.execute(
                 "INSERT INTO files (
@@ -2791,17 +2819,24 @@ impl OwnedIndex {
                     file.folders_search,
                 ],
             )?;
+            rows_changed += changed_rows;
             progress.files_changed = progress.files_changed.saturating_add(changed_rows as u64);
             let file_id: i64 = transaction.query_row(
                 "SELECT id FROM files WHERE path = ?1",
                 [file.path_bytes],
                 |row| row.get(0),
             )?;
-            transaction.execute(
+            // A new membership (an overlapping root, or a root back online)
+            // changes what searches can see even when the file row did not.
+            rows_changed += transaction.execute(
                 "INSERT INTO root_files (root_id, file_id, scan_generation)
                  VALUES (?1, ?2, ?3)
-                 ON CONFLICT(root_id, file_id) DO UPDATE SET
-                    scan_generation = excluded.scan_generation",
+                 ON CONFLICT(root_id, file_id) DO NOTHING",
+                params![root_id, file_id, generation],
+            )?;
+            transaction.execute(
+                "UPDATE root_files SET scan_generation = ?3
+                 WHERE root_id = ?1 AND file_id = ?2 AND scan_generation != ?3",
                 params![root_id, file_id, generation],
             )?;
             if file.media_type == "video" {
@@ -2817,10 +2852,14 @@ impl OwnedIndex {
         progress.images_indexed = progress.images_indexed.saturating_add(images);
         progress.touch();
         persist_progress(&transaction, progress)?;
-        transaction.execute(
-            "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
-            [],
-        )?;
+        // A batch that confirmed only unchanged rows changed nothing a
+        // search could see, so it must not make every open view recount.
+        if rows_changed > 0 {
+            transaction.execute(
+                "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
+                [],
+            )?;
+        }
         transaction.commit()?;
         fire_sync_probe(root_id, SyncProbeSite::ScanBatchCommitted);
         Ok(())
@@ -2901,27 +2940,34 @@ impl OwnedIndex {
                 params![progress.root_id, generation, low, high, exact],
             )?;
         }
-        transaction.execute(
+        let dropped = transaction.execute(
             "DELETE FROM root_files
              WHERE root_id = ?1 AND scan_generation != ?2",
             params![progress.root_id, generation],
         )?;
-        transaction.execute(
-            "DELETE FROM files
-             WHERE NOT EXISTS (
-                SELECT 1 FROM root_files WHERE root_files.file_id = files.id
-             )",
-            [],
-        )?;
+        if dropped > 0 {
+            transaction.execute(
+                "DELETE FROM files
+                 WHERE NOT EXISTS (
+                    SELECT 1 FROM root_files WHERE root_files.file_id = files.id
+                 )",
+                [],
+            )?;
+        }
         persist_progress(&transaction, progress)?;
         transaction.execute(
             "UPDATE roots SET state = 'ready', updated_at_ns = ?2 WHERE id = ?1",
             params![progress.root_id, progress.updated_at_ns],
         )?;
-        transaction.execute(
-            "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
-            [],
-        )?;
+        // Batches bumped the revision for rows they changed; a finish that
+        // also dropped rows, or that brought the root back online, is a
+        // change of its own.
+        if dropped > 0 || !progress.was_ready {
+            transaction.execute(
+                "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
+                [],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -2981,6 +3027,7 @@ impl OwnedIndex {
                     scan_rate: files_indexed as f64 * 1_000_000_000.0 / elapsed_ns as f64,
                     error: row.get(15)?,
                     files_changed: 0,
+                    was_ready: false,
                 })
             })
             .optional()
@@ -3266,7 +3313,7 @@ impl OwnedIndex {
             [root_id],
             |row| row.get(0),
         )?;
-        transaction.execute(
+        let changed_rows = transaction.execute(
             "INSERT INTO files (
                 path, display_path, file_name, extension, media_type,
                 size_bytes, created_at_ns, modified_at_ns,
@@ -3288,7 +3335,17 @@ impl OwnedIndex {
                 END,
                 file_name_search = excluded.file_name_search,
                 tags_search = excluded.tags_search,
-                folders_search = excluded.folders_search",
+                folders_search = excluded.folders_search
+             WHERE files.display_path IS NOT excluded.display_path
+                OR files.file_name IS NOT excluded.file_name
+                OR files.extension IS NOT excluded.extension
+                OR files.media_type IS NOT excluded.media_type
+                OR files.size_bytes IS NOT excluded.size_bytes
+                OR files.created_at_ns IS NOT excluded.created_at_ns
+                OR files.modified_at_ns IS NOT excluded.modified_at_ns
+                OR files.file_name_search IS NOT excluded.file_name_search
+                OR files.tags_search IS NOT excluded.tags_search
+                OR files.folders_search IS NOT excluded.folders_search",
             params![
                 file.path_bytes,
                 file.path.to_string_lossy(),
@@ -3308,17 +3365,24 @@ impl OwnedIndex {
             [file.path_bytes],
             |row| row.get(0),
         )?;
-        transaction.execute(
+        let new_membership = transaction.execute(
             "INSERT INTO root_files (root_id, file_id, scan_generation)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(root_id, file_id) DO UPDATE SET
-                scan_generation = excluded.scan_generation",
+             ON CONFLICT(root_id, file_id) DO NOTHING",
             params![root_id, file_id, generation],
         )?;
         transaction.execute(
-            "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
-            [],
+            "UPDATE root_files SET scan_generation = ?3
+             WHERE root_id = ?1 AND file_id = ?2 AND scan_generation != ?3",
+            params![root_id, file_id, generation],
         )?;
+        let changed_rows = changed_rows + new_membership;
+        if changed_rows > 0 {
+            transaction.execute(
+                "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
+                [],
+            )?;
+        }
         transaction.commit()?;
         fire_sync_probe(root_id, SyncProbeSite::FileCommitted);
         Ok(())
@@ -3382,38 +3446,30 @@ impl OwnedIndex {
     }
 
     fn remove_indexed_path(&mut self, root_id: &str, path: &Path) -> Result<(), OwnedIndexError> {
-        let file_ids = {
-            let mut statement = self.connection.prepare(
-                "SELECT files.id, files.path
-                 FROM files
-                 JOIN root_files ON root_files.file_id = files.id
-                 WHERE root_files.root_id = ?1",
-            )?;
-            let rows = statement.query_map([root_id], |row| {
-                Ok((row.get::<_, i64>(0)?, path_from_bytes(row.get(1)?)))
-            })?;
-            let mut file_ids = Vec::new();
-            for row in rows {
-                let (file_id, indexed_path) = row?;
-                if indexed_path.starts_with(path) {
-                    file_ids.push(file_id);
-                }
-            }
-            file_ids
-        };
+        // The path index answers "this file or anything below it" directly;
+        // a watcher event for a file the index never held (a partial
+        // download, a hidden sidecar) must not read the whole library.
+        let (exact, low, high) = path_subtree_bounds(path);
         let transaction = write_transaction(&mut self.connection)?;
-        for file_id in file_ids {
-            transaction.execute(
-                "DELETE FROM root_files WHERE root_id = ?1 AND file_id = ?2",
-                params![root_id, file_id],
-            )?;
+        let removed = transaction.execute(
+            "DELETE FROM root_files
+             WHERE root_id = ?1
+               AND file_id IN (
+                   SELECT id FROM files
+                   WHERE path = ?2 OR (path >= ?3 AND path < ?4)
+               )",
+            params![root_id, exact, low, high],
+        )?;
+        if removed == 0 {
+            return Ok(());
         }
         transaction.execute(
             "DELETE FROM files
-             WHERE NOT EXISTS (
-                SELECT 1 FROM root_files WHERE root_files.file_id = files.id
-             )",
-            [],
+             WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
+               AND NOT EXISTS (
+                   SELECT 1 FROM root_files WHERE root_files.file_id = files.id
+               )",
+            params![exact, low, high],
         )?;
         transaction.execute(
             "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
@@ -4532,6 +4588,31 @@ mod tests {
         assert_eq!(first.files_changed, 2);
         assert_eq!(unchanged.files_changed, 0);
         assert_eq!(changed.files_changed, 2);
+    }
+
+    #[test]
+    fn unchanged_scans_and_events_for_unknown_paths_leave_the_revision_alone() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("media");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.mp4"), b"clip").unwrap();
+        let mut index = OwnedIndex::open(&directory.path().join("index.sqlite3")).unwrap();
+        index.insert_root("root", &root).unwrap();
+        index.scan_root("root", &root, |_| {}).unwrap();
+        let settled = index.revision().unwrap();
+
+        index.scan_root("root", &root, |_| {}).unwrap();
+        index
+            .remove_indexed_path("root", &root.join("movie.mkv.part"))
+            .unwrap();
+
+        assert_eq!(index.revision().unwrap(), settled);
+        index
+            .remove_indexed_path("root", &root.join("a.mp4"))
+            .unwrap();
+        assert!(index.revision().unwrap() > settled);
+        assert!(indexed_display_paths(&index).is_empty());
     }
 
     #[test]

@@ -87,7 +87,6 @@ where
 /// cache that was never filled.
 pub fn preview(video: &Path) -> Option<Vec<PathBuf>> {
     let cache = cache_dir()?;
-    prune_cache_if_due();
     let key = fingerprint(video);
     let frames: Vec<PathBuf> = (0..PREVIEW_FRAMES)
         .map(|number| cache.join(format!("{key}-preview-{number}.jpg")))
@@ -99,6 +98,7 @@ pub fn preview(video: &Path) -> Option<Vec<PathBuf>> {
     if cached_failure(&failure).is_some() {
         return None;
     }
+    prune_cache_if_due();
     let offsets = match crate::media::probe_duration_seconds(video) {
         Ok(duration) => preview_offsets(duration, PREVIEW_FRAMES),
         Err(message) => {
@@ -201,53 +201,61 @@ pub(crate) fn temp_cache_output_root() -> PathBuf {
     std::env::temp_dir().join(cache_dir_name_for(current_uid()))
 }
 
-/// The most the cache may hold before the oldest pictures are removed.
-const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// How often a folder pass may re-measure the cache. Measuring a cache of
-/// hundreds of thousands of files is a directory walk of its own.
+/// The most the cache may hold before pictures are removed. Sized for a
+/// library of around a hundred thousand videos; preview frames go first.
+const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// How often the cache may be re-measured. Measuring a cache of hundreds of
+/// thousands of files is a directory walk of its own.
 const PRUNE_INTERVAL_SECS: u64 = 10 * 60;
+const PRUNE_STAMP: &str = ".last-prune";
 
-/// Removes the oldest cached pictures once the cache outgrows its limit,
-/// at most once per [`PRUNE_INTERVAL_SECS`].
+/// Removes pictures once the cache outgrows its limit, at most once per
+/// [`PRUNE_INTERVAL_SECS`]. The throttle is the modification time of a stamp
+/// file in the cache, not process memory: `ts thumbnail` and `ts preview` run
+/// as one short-lived process per request, so a static would never throttle.
 pub(crate) fn prune_cache_if_due() {
-    static LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let last = LAST_PRUNE.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < PRUNE_INTERVAL_SECS {
+    let Some(cache) = cache_dir() else {
+        return;
+    };
+    let stamp = cache.join(PRUNE_STAMP);
+    let due = fs::metadata(&stamp)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_none_or(|age| age.as_secs() >= PRUNE_INTERVAL_SECS);
+    if !due || fs::write(&stamp, b"").is_err() {
         return;
     }
-    LAST_PRUNE.store(now, Ordering::Relaxed);
-    if let Some(cache) = cache_dir() {
-        prune_cache(&cache, MAX_CACHE_BYTES);
-    }
+    prune_cache(&cache, MAX_CACHE_BYTES);
 }
 
-/// Deletes files, oldest first, until `directory` holds at most `max_bytes`.
+/// Deletes files until `directory` holds at most `max_bytes`: preview frames
+/// first (they regenerate on hover), then the oldest thumbnails.
 fn prune_cache(directory: &Path, max_bytes: u64) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
-    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+    let mut files: Vec<(bool, std::time::SystemTime, u64, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
-            metadata.is_file().then(|| {
-                (
-                    metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-                    metadata.len(),
-                    entry.path(),
-                )
-            })
+            if !metadata.is_file() || entry.file_name().to_string_lossy().starts_with('.') {
+                return None;
+            }
+            Some((
+                !entry.file_name().to_string_lossy().contains("-preview-"),
+                metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                metadata.len(),
+                entry.path(),
+            ))
         })
         .collect();
-    let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+    let mut total: u64 = files.iter().map(|(_, _, size, _)| size).sum();
     if total <= max_bytes {
         return;
     }
     files.sort();
-    for (_, size, path) in files {
+    for (_, _, size, path) in files {
         if total <= max_bytes {
             break;
         }
