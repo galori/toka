@@ -1575,6 +1575,8 @@ pub fn run() {
         }
         return;
     }
+    #[cfg(target_os = "linux")]
+    player_linux::prefer_x11();
 
     // A release GUI launch from an interactive shell hands off to a detached
     // child with no standard streams and exits, so the shell gets its prompt
