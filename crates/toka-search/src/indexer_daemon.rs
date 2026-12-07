@@ -1522,8 +1522,16 @@ mod tests {
         let mut supervisor = test_supervisor(database, thumbnails);
         supervisor.reconcile();
 
-        let backfilled = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(backfilled, sub.canonicalize().unwrap());
+        // The scan hook may name the root before or after the backfill names
+        // the subfolder; only the subfolder proves the backfill fired.
+        let expected = sub.canonicalize().unwrap();
+        let mut seen = Vec::new();
+        while !seen.contains(&expected) {
+            match receiver.recv_timeout(Duration::from_secs(10)) {
+                Ok(folder) => seen.push(folder),
+                Err(_) => panic!("the backfill never enqueued {expected:?}; saw {seen:?}"),
+            }
+        }
     }
 
     #[test]

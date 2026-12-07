@@ -292,6 +292,10 @@ pub struct ScanProgress {
     /// anything new worth thumbnailing.
     #[serde(skip)]
     pub files_changed: u64,
+    /// Whether the root was `ready` when this scan began, so a scan that
+    /// brings a root back online can announce it. Not persisted.
+    #[serde(skip)]
+    was_ready: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +328,7 @@ impl ScanProgress {
             scan_rate: 0.0,
             error: None,
             files_changed: 0,
+            was_ready: false,
         }
     }
 
@@ -2710,9 +2715,17 @@ impl OwnedIndex {
         root_id: &str,
         root: &Path,
     ) -> Result<(i64, ScanProgress), OwnedIndexError> {
-        let progress = ScanProgress::new(root_id);
+        let mut progress = ScanProgress::new(root_id);
         let root_bytes = path_bytes(root);
         let transaction = write_transaction(&mut self.connection)?;
+        progress.was_ready = transaction
+            .query_row(
+                "SELECT state = 'ready' FROM roots WHERE id = ?1",
+                [root_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
         // Update-only: a scan must never resurrect a root that was removed
         // after the caller read the roots table.
         let changed = transaction.execute(
@@ -2813,11 +2826,17 @@ impl OwnedIndex {
                 [file.path_bytes],
                 |row| row.get(0),
             )?;
-            transaction.execute(
+            // A new membership (an overlapping root, or a root back online)
+            // changes what searches can see even when the file row did not.
+            rows_changed += transaction.execute(
                 "INSERT INTO root_files (root_id, file_id, scan_generation)
                  VALUES (?1, ?2, ?3)
-                 ON CONFLICT(root_id, file_id) DO UPDATE SET
-                    scan_generation = excluded.scan_generation",
+                 ON CONFLICT(root_id, file_id) DO NOTHING",
+                params![root_id, file_id, generation],
+            )?;
+            transaction.execute(
+                "UPDATE root_files SET scan_generation = ?3
+                 WHERE root_id = ?1 AND file_id = ?2 AND scan_generation != ?3",
                 params![root_id, file_id, generation],
             )?;
             if file.media_type == "video" {
@@ -2941,8 +2960,9 @@ impl OwnedIndex {
             params![progress.root_id, progress.updated_at_ns],
         )?;
         // Batches bumped the revision for rows they changed; a finish that
-        // also dropped rows is a change of its own.
-        if dropped > 0 {
+        // also dropped rows, or that brought the root back online, is a
+        // change of its own.
+        if dropped > 0 || !progress.was_ready {
             transaction.execute(
                 "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
                 [],
@@ -3007,6 +3027,7 @@ impl OwnedIndex {
                     scan_rate: files_indexed as f64 * 1_000_000_000.0 / elapsed_ns as f64,
                     error: row.get(15)?,
                     files_changed: 0,
+                    was_ready: false,
                 })
             })
             .optional()
@@ -3344,13 +3365,18 @@ impl OwnedIndex {
             [file.path_bytes],
             |row| row.get(0),
         )?;
-        transaction.execute(
+        let new_membership = transaction.execute(
             "INSERT INTO root_files (root_id, file_id, scan_generation)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(root_id, file_id) DO UPDATE SET
-                scan_generation = excluded.scan_generation",
+             ON CONFLICT(root_id, file_id) DO NOTHING",
             params![root_id, file_id, generation],
         )?;
+        transaction.execute(
+            "UPDATE root_files SET scan_generation = ?3
+             WHERE root_id = ?1 AND file_id = ?2 AND scan_generation != ?3",
+            params![root_id, file_id, generation],
+        )?;
+        let changed_rows = changed_rows + new_membership;
         if changed_rows > 0 {
             transaction.execute(
                 "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
