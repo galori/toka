@@ -1,5 +1,6 @@
 mod addons;
 mod cli;
+mod diagnostics;
 mod external_players;
 mod launch;
 #[cfg(target_os = "linux")]
@@ -122,8 +123,11 @@ fn index_error(message: String) -> CommandError {
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(feature = "e2e")))]
 #[tauri::command]
-fn index_state() -> Result<OwnedIndexState, CommandError> {
-    ts_client::index_state().map_err(index_error)
+async fn index_state() -> Result<OwnedIndexState, CommandError> {
+    blocking(|| diagnostics::timed("index_state", ts_client::index_state))
+        .await
+        .map_err(background_error)?
+        .map_err(index_error)
 }
 
 // Integration builds search through a fixture `ts` rather than a
@@ -131,7 +135,7 @@ fn index_state() -> Result<OwnedIndexState, CommandError> {
 // the fixture's search screen deterministic and prevents tests from
 // writing the developer's real folder configuration.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "e2e"))]
-#[tauri::command]
+#[tauri::command(async)]
 fn index_state() -> OwnedIndexState {
     OwnedIndexState {
         supported: false,
@@ -155,7 +159,7 @@ struct UnsupportedIndexState {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[tauri::command]
+#[tauri::command(async)]
 fn index_state() -> UnsupportedIndexState {
     UnsupportedIndexState {
         supported: false,
@@ -172,8 +176,14 @@ fn index_state() -> UnsupportedIndexState {
     any(not(feature = "e2e"), feature = "native-e2e")
 ))]
 #[tauri::command]
-fn add_index_folder(path: String) -> Result<OwnedIndexState, CommandError> {
-    ts_client::folders_add(Path::new(&path)).map_err(index_error)
+async fn add_index_folder(path: String) -> Result<OwnedIndexState, CommandError> {
+    blocking(move || {
+        let _one_at_a_time = index_folder_mutation();
+        ts_client::folders_add(Path::new(&path))
+    })
+    .await
+    .map_err(background_error)?
+    .map_err(index_error)
 }
 
 #[cfg(all(
@@ -181,8 +191,14 @@ fn add_index_folder(path: String) -> Result<OwnedIndexState, CommandError> {
     any(not(feature = "e2e"), feature = "native-e2e")
 ))]
 #[tauri::command]
-fn remove_index_folder(id: String) -> Result<OwnedIndexState, CommandError> {
-    ts_client::folders_remove_by_id(&id).map_err(index_error)
+async fn remove_index_folder(id: String) -> Result<OwnedIndexState, CommandError> {
+    blocking(move || {
+        let _one_at_a_time = index_folder_mutation();
+        ts_client::folders_remove_by_id(&id)
+    })
+    .await
+    .map_err(background_error)?
+    .map_err(index_error)
 }
 
 impl From<SearchError> for CommandError {
@@ -274,12 +290,12 @@ fn addon_search_page(
     search_with_addon(request, &addon_search, engine, registry)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_log_settings(logger: State<'_, Arc<SearchLogger>>) -> SearchLogSettings {
     logger.settings()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_search_log_settings(
     verbose: bool,
     path: Option<String>,
@@ -761,7 +777,7 @@ async fn open_file(
 }
 
 /// The players installed on this computer that Toka can hand a playlist to.
-#[tauri::command]
+#[tauri::command(async)]
 fn external_players() -> Vec<external_players::ExternalPlayer> {
     external_players::available(|command| {
         external_players::on_path(command, std::env::var_os("PATH"))
@@ -769,7 +785,7 @@ fn external_players() -> Vec<external_players::ExternalPlayer> {
 }
 
 /// Writes the search results to a playlist file and opens it in `player`.
-#[tauri::command]
+#[tauri::command(async)]
 fn open_in_external_player(
     player: String,
     result_ids: Vec<String>,
@@ -841,7 +857,7 @@ impl addons::ActionHost for SystemActionHost {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn matching_addon_actions(
     result_id: String,
     engine: State<'_, Arc<SearchEngine>>,
@@ -852,7 +868,7 @@ fn matching_addon_actions(
     Ok(registry.matching_actions(&file_name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn run_addon_action(
     result_id: String,
     addon_id: String,
@@ -875,7 +891,7 @@ fn run_addon_action(
 
 /// Starts another Toka. The desktop launcher raises the one already running
 /// rather than opening a second, so the running one has to be able to ask.
-#[tauri::command]
+#[tauri::command(async)]
 fn open_new_window() -> Result<(), CommandError> {
     start_toka(None)
 }
@@ -883,7 +899,7 @@ fn open_new_window() -> Result<(), CommandError> {
 /// Starts another Toka on the folder the video `result_id` names sits in, the
 /// way `toka /that/folder` would, so it plays the rest of that folder while
 /// this one carries on with its own playlist.
-#[tauri::command]
+#[tauri::command(async)]
 fn open_folder_in_new_window(
     result_id: String,
     engine: State<'_, Arc<SearchEngine>>,
@@ -892,7 +908,7 @@ fn open_folder_in_new_window(
     start_toka(Some(folder_of(&path)?))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_parent_folder_in_new_window(
     result_id: String,
     engine: State<'_, Arc<SearchEngine>>,
@@ -983,12 +999,30 @@ fn start_toka(folder: Option<&std::path::Path>) -> Result<(), CommandError> {
 }
 
 #[tauri::command]
-fn delete_video(
+async fn delete_video(
     result_id: String,
+    app: tauri::AppHandle,
     engine: State<'_, Arc<SearchEngine>>,
-    deleted: State<'_, Mutex<Option<DeletedVideo>>>,
 ) -> Result<(), CommandError> {
-    let path = engine.video_path(&result_id).map_err(CommandError::from)?;
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        delete_video_now(
+            &result_id,
+            &engine,
+            &app.state::<Mutex<Option<DeletedVideo>>>(),
+        )
+    })
+    .await
+    .map_err(background_error)?
+}
+
+fn delete_video_now(
+    result_id: &str,
+    engine: &SearchEngine,
+    deleted: &Mutex<Option<DeletedVideo>>,
+) -> Result<(), CommandError> {
+    let _guard = file_mutation();
+    let path = engine.video_path(result_id).map_err(CommandError::from)?;
     let trash_name = move_to_trash(&path)?;
     ts_client::sync_path_best_effort(&path);
     *deleted.lock().unwrap() = trash_name.map(|trash_name| DeletedVideo {
@@ -1029,7 +1063,14 @@ fn restore_from_trash(item: &DeletedVideo) -> std::io::Result<bool> {
 }
 
 #[tauri::command]
-fn undo_delete(deleted: State<'_, Mutex<Option<DeletedVideo>>>) -> Result<(), CommandError> {
+async fn undo_delete(app: tauri::AppHandle) -> Result<(), CommandError> {
+    blocking(move || undo_delete_now(&app.state::<Mutex<Option<DeletedVideo>>>()))
+        .await
+        .map_err(background_error)?
+}
+
+fn undo_delete_now(deleted: &Mutex<Option<DeletedVideo>>) -> Result<(), CommandError> {
+    let _guard = file_mutation();
     let item = deleted.lock().unwrap().take().ok_or_else(|| CommandError {
         kind: "Delete",
         message: "There is no video deletion to undo.".into(),
@@ -1061,65 +1102,90 @@ fn undo_delete(deleted: State<'_, Mutex<Option<DeletedVideo>>>) -> Result<(), Co
 }
 
 #[tauri::command]
-fn set_video_tags(
+async fn set_video_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<VideoTagUpdate, TagsError> {
-    update_video_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::set,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_video_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::set,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 #[tauri::command]
-fn add_video_tags(
+async fn add_video_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<VideoTagUpdate, TagsError> {
-    update_video_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::add,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_video_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::add,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 #[tauri::command]
-fn remove_video_tags(
+async fn remove_video_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<VideoTagUpdate, TagsError> {
-    update_video_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::remove,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_video_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::remove,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 /// Puts the same tags on every video in `result_ids`, in one call rather than
 /// one call each: a page of results is hundreds of videos, and tagging is a
 /// rename, so this has to walk them one at a time behind a single request.
 #[tauri::command]
-fn add_tags_to_videos(
+async fn add_tags_to_videos(
     result_ids: Vec<String>,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
-) -> BulkTagUpdate {
-    tag_videos(
-        &result_ids,
-        &tags,
-        &engine,
-        ts_client::sync_rename_best_effort,
-    )
+) -> Result<BulkTagUpdate, CommandError> {
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        let _timing = diagnostics::Timing::start("add_tags_to_videos");
+        tag_videos(
+            &result_ids,
+            &tags,
+            &engine,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(background_error)
 }
 
 fn tag_videos(
@@ -1159,6 +1225,18 @@ fn tag_videos(
 /// Retags the video behind `result_id` and keeps the index pointing at
 /// the renamed file before the command returns.
 fn update_video_tags(
+    result_id: &str,
+    tags: &[String],
+    engine: &SearchEngine,
+    operation: fn(&Path, &[String]) -> Result<tags::TagUpdate, String>,
+    on_rename: impl Fn(&Path, &Path),
+) -> Result<VideoTagUpdate, TagsError> {
+    diagnostics::timed("update_video_tags", || {
+        update_video_tags_untimed(result_id, tags, engine, operation, on_rename)
+    })
+}
+
+fn update_video_tags_untimed(
     result_id: &str,
     tags: &[String],
     engine: &SearchEngine,
@@ -1219,33 +1297,45 @@ async fn get_top_tags() -> Result<Vec<toka_search::top_tags::TopTag>, CommandErr
 }
 
 #[tauri::command]
-fn add_folder_tags(
+async fn add_folder_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<FolderTagUpdate, TagsError> {
-    update_folder_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::add,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_folder_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::add,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 #[tauri::command]
-fn remove_folder_tags(
+async fn remove_folder_tags(
     result_id: String,
     tags: Vec<String>,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<FolderTagUpdate, TagsError> {
-    update_folder_tags(
-        &result_id,
-        &tags,
-        &engine,
-        tags::remove,
-        ts_client::sync_rename_best_effort,
-    )
+    let engine = Arc::clone(engine.inner());
+    blocking(move || {
+        let _guard = file_mutation();
+        update_folder_tags(
+            &result_id,
+            &tags,
+            &engine,
+            tags::remove,
+            ts_client::sync_rename_best_effort,
+        )
+    })
+    .await
+    .map_err(tags_background_error)?
 }
 
 /// Retags the folder the video behind `result_id` sits in. That renames the
@@ -1282,12 +1372,13 @@ fn update_folder_tags(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn prepare_video(
     result_id: String,
     app: tauri::AppHandle,
     engine: State<'_, Arc<SearchEngine>>,
 ) -> Result<PreparedVideo, CommandError> {
+    let _timing = diagnostics::Timing::start("prepare_video");
     let path = engine.video_path(&result_id).map_err(CommandError::from)?;
     app.asset_protocol_scope()
         .allow_file(&path)
@@ -1318,7 +1409,7 @@ fn prepare_video(
 
 /// WebVTT cues for a sidecar subtitle, so the web media engine can attach a
 /// text track without the frontend ever seeing a filesystem path.
-#[tauri::command]
+#[tauri::command(async)]
 fn subtitle_cues(
     result_id: String,
     track: usize,
@@ -1614,6 +1705,7 @@ pub fn run() {
         cfg!(feature = "e2e"),
     );
     let registry = Arc::new(addons::AddonRegistry::system(user_addons.as_deref()));
+    diagnostics::init();
     let logger = Arc::new(SearchLogger::system());
     // No rename overlay of the app's own: the overlay lives with the
     // index, so only `ts` reads and writes it. The engine keeps renames
@@ -1635,6 +1727,7 @@ pub fn run() {
         search_log_settings,
         set_search_log_settings,
         index_state,
+        diagnostics::log_diagnostics,
         launch_intent,
         launch_preview,
         open_folder,
@@ -1673,6 +1766,7 @@ pub fn run() {
                 search_log_settings,
                 set_search_log_settings,
                 index_state,
+                diagnostics::log_diagnostics,
                 add_index_folder,
                 remove_index_folder,
                 launch_intent,
@@ -1723,6 +1817,7 @@ pub fn run() {
         search_log_settings,
         set_search_log_settings,
         index_state,
+        diagnostics::log_diagnostics,
         add_index_folder,
         remove_index_folder,
         launch_intent,
@@ -1757,6 +1852,7 @@ pub fn run() {
         search_log_settings,
         set_search_log_settings,
         index_state,
+        diagnostics::log_diagnostics,
         launch_intent,
         launch_preview,
         open_folder,
@@ -1789,6 +1885,7 @@ pub fn run() {
         search_log_settings,
         set_search_log_settings,
         index_state,
+        diagnostics::log_diagnostics,
         launch_intent,
         launch_preview,
         open_folder,
@@ -1815,9 +1912,119 @@ pub fn run() {
         subtitle_cues
     ]);
 
-    builder
-        .run(tauri::generate_context!())
-        .expect("error while running Toka");
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("error while building Toka");
+    diagnostics::watch_ui_thread(app.handle().clone());
+    app.run(|_, _| {});
+}
+
+/// Renames and trashing used to queue on the UI thread, one at a time. Now
+/// that they run on worker threads, two of them on one file would race, so
+/// each takes this lock for as long as it touches the filesystem.
+static FILE_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Index folder changes check for overlapping roots and then insert, so two
+/// of them at once could both pass the check.
+static INDEX_FOLDER_MUTATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(not(feature = "e2e"), feature = "native-e2e")
+))]
+fn index_folder_mutation() -> std::sync::MutexGuard<'static, ()> {
+    INDEX_FOLDER_MUTATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Runs slow synchronous work on the blocking pool, so waiting on a lock or a
+/// helper process never holds one of the async runtime's few workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("Toka's background work stopped unexpectedly: {error}"))
+}
+
+fn background_error(message: String) -> CommandError {
+    CommandError {
+        kind: "Background",
+        message,
+    }
+}
+
+fn tags_background_error(message: String) -> TagsError {
+    TagsError {
+        kind: "Tags",
+        message,
+    }
+}
+
+fn file_mutation() -> std::sync::MutexGuard<'static, ()> {
+    let _waiting = diagnostics::Timing::start("file_mutation_wait");
+    FILE_MUTATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod command_thread_tests {
+    //! A plain `#[tauri::command] fn` runs on the UI thread, where a slow
+    //! helper process or disk read freezes every key press. Only the commands
+    //! that touch the mpv render context or GTK may stay there.
+    const UI_THREAD_COMMANDS: &[&str] = &[
+        "load_native_video",
+        "set_native_paused",
+        "set_native_speed",
+        "set_native_volume",
+        "native_video_rotation",
+        "set_native_video_rotation",
+        "set_native_video_aspect",
+        "native_subtitle_tracks",
+        "set_native_subtitle",
+        "seek_native_video",
+        "step_native_video",
+        "show_native_video_text",
+        "native_playback_state",
+        "stop_native_video",
+        "set_native_video_bounds",
+    ];
+
+    #[test]
+    fn only_native_player_commands_run_on_the_ui_thread() {
+        let source = include_str!("lib.rs");
+        let lines: Vec<&str> = source.lines().collect();
+        let mut offenders = Vec::new();
+        for (number, line) in lines.iter().enumerate() {
+            if line.trim() != "#[tauri::command]" {
+                continue;
+            }
+            let Some(declaration) = lines[number + 1..]
+                .iter()
+                .find(|next| !next.trim_start().starts_with("#["))
+            else {
+                continue;
+            };
+            let declaration = declaration.trim_start();
+            if declaration.starts_with("async fn") {
+                continue;
+            }
+            let name = declaration
+                .trim_start_matches("fn ")
+                .split('(')
+                .next()
+                .unwrap_or_default();
+            if !UI_THREAD_COMMANDS.contains(&name) {
+                offenders.push(name.to_owned());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "these commands block the UI thread; use #[tauri::command(async)]: {offenders:?}"
+        );
+    }
 }
 
 #[cfg(test)]

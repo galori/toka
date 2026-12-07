@@ -284,6 +284,102 @@ test("opens help over the player without letting Escape leave playback", async (
   expect(screen.getByLabelText("Playing summer.mp4")).toBeVisible();
 });
 
+const idleIndex = {
+  supported: true,
+  revision: 1,
+  indexedVideos: 1,
+  indexedImages: 0,
+  folders: [{ id: "videos", path: "/Videos", status: "ready" as const }],
+};
+
+test("polls an idle index slowly and an indexing one quickly", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    indexStateMock.mockResolvedValue(idleIndex);
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const before = indexStateMock.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(indexStateMock.mock.calls.length).toBe(before);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(indexStateMock.mock.calls.length).toBe(before + 1);
+
+    indexStateMock.mockResolvedValue({
+      ...idleIndex,
+      folders: [{ id: "videos", path: "/Videos", status: "indexing" as const }],
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    const indexing = indexStateMock.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(indexStateMock.mock.calls.length).toBeGreaterThanOrEqual(
+      indexing + 3,
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("does not start an index poll while the last one is still pending", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    indexStateMock.mockResolvedValueOnce({
+      ...idleIndex,
+      folders: [{ id: "videos", path: "/Videos", status: "indexing" as const }],
+    });
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    indexStateMock.mockReset().mockReturnValue(new Promise(() => {}));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(indexStateMock).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("does not poll the index while a video plays", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    indexStateMock.mockResolvedValue({
+      ...idleIndex,
+      folders: [{ id: "videos", path: "/Videos", status: "indexing" as const }],
+    });
+    launchIntentMock.mockResolvedValue({
+      page: {
+        query: "summer.m3u8",
+        page: 1,
+        pageSize: 24,
+        totalResults: 1,
+        totalPages: 1,
+        results: [{ id: "video-1", fileName: "summer.mp4", extension: "mp4" }],
+      },
+    });
+    invokeMock.mockResolvedValue({ filePath: "/Videos/summer.mp4" });
+    render(<App />);
+    expect(await screen.findByLabelText("Playing summer.mp4")).toBeVisible();
+    const before = indexStateMock.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(indexStateMock.mock.calls.length).toBe(before);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("opens folder setup on first launch when search folders are supported", async () => {
   indexStateMock.mockResolvedValue({
     supported: true,
