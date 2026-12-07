@@ -350,21 +350,48 @@ function VideoThumbnail({
       typeof IntersectionObserver === "undefined"
     )
       return;
+    // Asked for while the tile is within reach of the viewport, and withdrawn
+    // if the viewer scrolls away before it starts: otherwise a long scroll
+    // through a big library queues a thumbnail for every tile it passed.
+    let requested = false;
+    // Whether this tile already gave up its place in the queue, which it may
+    // do once: a second release would take another tile's place.
+    let released = false;
+    let request = 0;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
-        setThumbnailLoading(true);
-        void thumbnailQueue
-          .load(video.id)
-          .then(setThumbnailPath)
-          .catch(() => {})
-          .finally(() => setThumbnailLoading(false));
+        const visible = entries[entries.length - 1]?.isIntersecting;
+        if (visible && !requested) {
+          requested = true;
+          const current = ++request;
+          setThumbnailLoading(true);
+          void thumbnailQueue
+            .load(video.id)
+            .then((path) => {
+              if (current === request) setThumbnailPath(path);
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (current === request) setThumbnailLoading(false);
+            });
+        } else if (!visible && requested && !released) {
+          if (thumbnailQueue.cancel(video.id)) {
+            requested = false;
+            request += 1;
+            setThumbnailLoading(false);
+          } else {
+            released = true;
+          }
+        }
       },
       { rootMargin: "1000px" },
     );
     observer.observe(container.current);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      request += 1;
+      if (requested && !released) thumbnailQueue.cancel(video.id);
+    };
   }, [thumbnailPath, video.id]);
 
   const showing = (previewing ? frames?.[frame] : undefined) ?? thumbnailPath;

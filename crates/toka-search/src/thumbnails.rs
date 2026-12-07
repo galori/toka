@@ -50,6 +50,8 @@ fn generate_result(video: &Path) -> Result<PathBuf, GenerationFailure> {
     }
     let output = cache_path(video)
         .ok_or_else(|| GenerationFailure::New("the thumbnail cache could not be created".into()))?;
+    // Interactive writes count too, not just background folder passes.
+    prune_cache_if_due();
     let failure = failure_marker(&output);
     if let Some(message) = cached_failure(&failure) {
         return Err(GenerationFailure::Cached(message));
@@ -85,6 +87,7 @@ where
 /// cache that was never filled.
 pub fn preview(video: &Path) -> Option<Vec<PathBuf>> {
     let cache = cache_dir()?;
+    prune_cache_if_due();
     let key = fingerprint(video);
     let frames: Vec<PathBuf> = (0..PREVIEW_FRAMES)
         .map(|number| cache.join(format!("{key}-preview-{number}.jpg")))
@@ -182,8 +185,76 @@ fn secure_cache_dir(dir: &Path, _uid: u32) -> Option<()> {
     Some(())
 }
 
+/// The thumbnail cache lives in the user's cache directory, not the system
+/// temporary one: `/tmp` is RAM-backed on many Linux distributions (a large
+/// library's pictures would fill memory) and is cleared on reboot. The
+/// temporary directory is only the fallback where no cache directory exists.
 pub fn cache_output_root() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(cache_dir_name_for(current_uid()))
+}
+
+/// Where the uid-scoped cache lived before it moved to the user cache
+/// directory. Nothing writes here now; a reset removes it.
+pub(crate) fn temp_cache_output_root() -> PathBuf {
     std::env::temp_dir().join(cache_dir_name_for(current_uid()))
+}
+
+/// The most the cache may hold before the oldest pictures are removed.
+const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How often a folder pass may re-measure the cache. Measuring a cache of
+/// hundreds of thousands of files is a directory walk of its own.
+const PRUNE_INTERVAL_SECS: u64 = 10 * 60;
+
+/// Removes the oldest cached pictures once the cache outgrows its limit,
+/// at most once per [`PRUNE_INTERVAL_SECS`].
+pub(crate) fn prune_cache_if_due() {
+    static LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let last = LAST_PRUNE.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < PRUNE_INTERVAL_SECS {
+        return;
+    }
+    LAST_PRUNE.store(now, Ordering::Relaxed);
+    if let Some(cache) = cache_dir() {
+        prune_cache(&cache, MAX_CACHE_BYTES);
+    }
+}
+
+/// Deletes files, oldest first, until `directory` holds at most `max_bytes`.
+fn prune_cache(directory: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            metadata.is_file().then(|| {
+                (
+                    metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    metadata.len(),
+                    entry.path(),
+                )
+            })
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort();
+    for (_, size, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
 }
 
 /// The pre-uid-scoping cache root: uid-scoping orphaned it (see
@@ -298,6 +369,30 @@ fn md5_fingerprint(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_removes_the_oldest_files_until_the_cache_fits() {
+        let directory = tempfile::tempdir().unwrap();
+        for (index, name) in ["old.jpg", "mid.jpg", "new.jpg"].into_iter().enumerate() {
+            let path = directory.path().join(name);
+            fs::write(&path, [0u8; 10]).unwrap();
+            let age = std::time::Duration::from_secs(1000 - index as u64 * 100);
+            let when = std::time::SystemTime::now() - age;
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+
+        prune_cache(directory.path(), 20);
+
+        assert!(!directory.path().join("old.jpg").exists());
+        assert!(directory.path().join("mid.jpg").exists());
+        assert!(directory.path().join("new.jpg").exists());
+    }
+
     use std::{fs, thread, time::Duration};
     use tempfile::tempdir;
 
@@ -307,8 +402,11 @@ mod tests {
         assert_eq!(cache_dir_name_for(0), "toka-thumbnails-0");
         assert_eq!(
             cache_output_root(),
-            std::env::temp_dir().join(cache_dir_name_for(current_uid()))
+            dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(cache_dir_name_for(current_uid()))
         );
+        assert_ne!(cache_output_root(), temp_cache_output_root());
     }
 
     #[test]

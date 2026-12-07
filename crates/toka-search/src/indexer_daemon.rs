@@ -1087,13 +1087,19 @@ impl OwnedSupervisor {
             let thumbnails = self.thumbnails.clone();
             let logger = Arc::clone(&self.logger);
             let root = path.clone();
+            // The first finished scan thumbnails the whole folder; a later
+            // repair scan only does when it found something new, so a large
+            // unchanged library is not walked again every repair scan.
+            let mut first_scan = true;
             match OwnedIndexWatcher::start_with_progress(
                 &self.database,
                 id.clone(),
                 path.clone(),
                 move |progress| {
                     if progress.phase == ScanPhase::Ready {
-                        thumbnails.enqueue(&root);
+                        if std::mem::take(&mut first_scan) || progress.files_changed > 0 {
+                            thumbnails.enqueue(&root);
+                        }
                         logger.record(format!(
                             "indexing complete for owned folder: {}",
                             root.display()
