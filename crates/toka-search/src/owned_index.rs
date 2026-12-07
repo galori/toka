@@ -26,6 +26,8 @@ use std::sync::Mutex;
 
 const SCHEMA_VERSION: i64 = 3;
 const REPAIR_SCAN_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// The soonest a watcher error may trigger another full repair scan.
+const MISSED_EVENT_REPAIR_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// Media files committed per scan transaction.
 const SCAN_BATCH_SIZE: usize = 128;
 
@@ -1594,6 +1596,11 @@ impl OwnedIndexWatcher {
         // the scan still runs, and the periodic repair scan picks up changes
         // the watcher cannot report.
         if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+            // Release the folders it did manage to watch: holding part of
+            // the user's whole inotify budget starves other programs, and
+            // every later new folder would fail again and look like a
+            // missed event.
+            let _ = watcher.unwatch(&root);
             eprintln!(
                 "Toka could not watch all of {} for changes ({error}); it will rescan it every {} minutes instead. On Linux, raise fs.inotify.max_user_watches to watch every folder live.",
                 root.display(),
@@ -1701,6 +1708,13 @@ impl OwnedIndexWatcher {
                             }
                         }
                         Ok(Err(error)) => {
+                            // One failure per new folder is routine when the
+                            // watch limit is reached; a full rescan for each
+                            // would re-walk the library for every folder an
+                            // unpacked archive creates.
+                            if last_repair_scan.elapsed() < MISSED_EVENT_REPAIR_COOLDOWN {
+                                continue;
+                            }
                             eprintln!("Toka's folder watcher missed an event: {error}");
                             repair_root(
                                 &mut index,
@@ -4548,6 +4562,31 @@ mod tests {
         assert_eq!(first.files_changed, 2);
         assert_eq!(unchanged.files_changed, 0);
         assert_eq!(changed.files_changed, 2);
+    }
+
+    #[test]
+    fn unchanged_scans_and_events_for_unknown_paths_leave_the_revision_alone() {
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("media");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.mp4"), b"clip").unwrap();
+        let mut index = OwnedIndex::open(&directory.path().join("index.sqlite3")).unwrap();
+        index.insert_root("root", &root).unwrap();
+        index.scan_root("root", &root, |_| {}).unwrap();
+        let settled = index.revision().unwrap();
+
+        index.scan_root("root", &root, |_| {}).unwrap();
+        index
+            .remove_indexed_path("root", &root.join("movie.mkv.part"))
+            .unwrap();
+
+        assert_eq!(index.revision().unwrap(), settled);
+        index
+            .remove_indexed_path("root", &root.join("a.mp4"))
+            .unwrap();
+        assert!(index.revision().unwrap() > settled);
+        assert!(indexed_display_paths(&index).is_empty());
     }
 
     #[test]
