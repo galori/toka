@@ -2743,6 +2743,7 @@ impl OwnedIndex {
         let transaction = write_transaction(&mut self.connection)?;
         let mut videos = 0u64;
         let mut images = 0u64;
+        let mut rows_changed = 0usize;
         for file in batch.drain(..) {
             let changed_rows = transaction.execute(
                 "INSERT INTO files (
@@ -2791,6 +2792,7 @@ impl OwnedIndex {
                     file.folders_search,
                 ],
             )?;
+            rows_changed += changed_rows;
             progress.files_changed = progress.files_changed.saturating_add(changed_rows as u64);
             let file_id: i64 = transaction.query_row(
                 "SELECT id FROM files WHERE path = ?1",
@@ -2817,10 +2819,14 @@ impl OwnedIndex {
         progress.images_indexed = progress.images_indexed.saturating_add(images);
         progress.touch();
         persist_progress(&transaction, progress)?;
-        transaction.execute(
-            "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
-            [],
-        )?;
+        // A batch that confirmed only unchanged rows changed nothing a
+        // search could see, so it must not make every open view recount.
+        if rows_changed > 0 {
+            transaction.execute(
+                "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
+                [],
+            )?;
+        }
         transaction.commit()?;
         fire_sync_probe(root_id, SyncProbeSite::ScanBatchCommitted);
         Ok(())
@@ -2901,27 +2907,33 @@ impl OwnedIndex {
                 params![progress.root_id, generation, low, high, exact],
             )?;
         }
-        transaction.execute(
+        let dropped = transaction.execute(
             "DELETE FROM root_files
              WHERE root_id = ?1 AND scan_generation != ?2",
             params![progress.root_id, generation],
         )?;
-        transaction.execute(
-            "DELETE FROM files
-             WHERE NOT EXISTS (
-                SELECT 1 FROM root_files WHERE root_files.file_id = files.id
-             )",
-            [],
-        )?;
+        if dropped > 0 {
+            transaction.execute(
+                "DELETE FROM files
+                 WHERE NOT EXISTS (
+                    SELECT 1 FROM root_files WHERE root_files.file_id = files.id
+                 )",
+                [],
+            )?;
+        }
         persist_progress(&transaction, progress)?;
         transaction.execute(
             "UPDATE roots SET state = 'ready', updated_at_ns = ?2 WHERE id = ?1",
             params![progress.root_id, progress.updated_at_ns],
         )?;
-        transaction.execute(
-            "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
-            [],
-        )?;
+        // Batches bumped the revision for rows they changed; a finish that
+        // also dropped rows is a change of its own.
+        if dropped > 0 {
+            transaction.execute(
+                "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
+                [],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -3266,7 +3278,7 @@ impl OwnedIndex {
             [root_id],
             |row| row.get(0),
         )?;
-        transaction.execute(
+        let changed_rows = transaction.execute(
             "INSERT INTO files (
                 path, display_path, file_name, extension, media_type,
                 size_bytes, created_at_ns, modified_at_ns,
@@ -3288,7 +3300,17 @@ impl OwnedIndex {
                 END,
                 file_name_search = excluded.file_name_search,
                 tags_search = excluded.tags_search,
-                folders_search = excluded.folders_search",
+                folders_search = excluded.folders_search
+             WHERE files.display_path IS NOT excluded.display_path
+                OR files.file_name IS NOT excluded.file_name
+                OR files.extension IS NOT excluded.extension
+                OR files.media_type IS NOT excluded.media_type
+                OR files.size_bytes IS NOT excluded.size_bytes
+                OR files.created_at_ns IS NOT excluded.created_at_ns
+                OR files.modified_at_ns IS NOT excluded.modified_at_ns
+                OR files.file_name_search IS NOT excluded.file_name_search
+                OR files.tags_search IS NOT excluded.tags_search
+                OR files.folders_search IS NOT excluded.folders_search",
             params![
                 file.path_bytes,
                 file.path.to_string_lossy(),
@@ -3315,10 +3337,12 @@ impl OwnedIndex {
                 scan_generation = excluded.scan_generation",
             params![root_id, file_id, generation],
         )?;
-        transaction.execute(
-            "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
-            [],
-        )?;
+        if changed_rows > 0 {
+            transaction.execute(
+                "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
+                [],
+            )?;
+        }
         transaction.commit()?;
         fire_sync_probe(root_id, SyncProbeSite::FileCommitted);
         Ok(())
@@ -3382,38 +3406,30 @@ impl OwnedIndex {
     }
 
     fn remove_indexed_path(&mut self, root_id: &str, path: &Path) -> Result<(), OwnedIndexError> {
-        let file_ids = {
-            let mut statement = self.connection.prepare(
-                "SELECT files.id, files.path
-                 FROM files
-                 JOIN root_files ON root_files.file_id = files.id
-                 WHERE root_files.root_id = ?1",
-            )?;
-            let rows = statement.query_map([root_id], |row| {
-                Ok((row.get::<_, i64>(0)?, path_from_bytes(row.get(1)?)))
-            })?;
-            let mut file_ids = Vec::new();
-            for row in rows {
-                let (file_id, indexed_path) = row?;
-                if indexed_path.starts_with(path) {
-                    file_ids.push(file_id);
-                }
-            }
-            file_ids
-        };
+        // The path index answers "this file or anything below it" directly;
+        // a watcher event for a file the index never held (a partial
+        // download, a hidden sidecar) must not read the whole library.
+        let (exact, low, high) = path_subtree_bounds(path);
         let transaction = write_transaction(&mut self.connection)?;
-        for file_id in file_ids {
-            transaction.execute(
-                "DELETE FROM root_files WHERE root_id = ?1 AND file_id = ?2",
-                params![root_id, file_id],
-            )?;
+        let removed = transaction.execute(
+            "DELETE FROM root_files
+             WHERE root_id = ?1
+               AND file_id IN (
+                   SELECT id FROM files
+                   WHERE path = ?2 OR (path >= ?3 AND path < ?4)
+               )",
+            params![root_id, exact, low, high],
+        )?;
+        if removed == 0 {
+            return Ok(());
         }
         transaction.execute(
             "DELETE FROM files
-             WHERE NOT EXISTS (
-                SELECT 1 FROM root_files WHERE root_files.file_id = files.id
-             )",
-            [],
+             WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
+               AND NOT EXISTS (
+                   SELECT 1 FROM root_files WHERE root_files.file_id = files.id
+               )",
+            params![exact, low, high],
         )?;
         transaction.execute(
             "UPDATE schema_meta SET value = value + 1 WHERE key = 'index_revision'",
