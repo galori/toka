@@ -2316,23 +2316,6 @@ impl OwnedIndex {
         Ok(())
     }
 
-    /// Whether any indexed file lives below `folder`.
-    pub(crate) fn has_files_under(&self, folder: &Path) -> Result<bool, OwnedIndexError> {
-        if self.is_empty_database() {
-            return Ok(false);
-        }
-        let (_, low, high) = path_subtree_bounds(folder);
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT 1 FROM files WHERE path >= ?1 AND path < ?2 LIMIT 1",
-                params![low, high],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    }
-
     pub(crate) fn revision(&self) -> Result<u64, OwnedIndexError> {
         if self.is_empty_database() {
             return Ok(0);

@@ -50,6 +50,8 @@ fn generate_result(video: &Path) -> Result<PathBuf, GenerationFailure> {
     }
     let output = cache_path(video)
         .ok_or_else(|| GenerationFailure::New("the thumbnail cache could not be created".into()))?;
+    // Interactive writes count too, not just background folder passes.
+    prune_cache_if_due();
     let failure = failure_marker(&output);
     if let Some(message) = cached_failure(&failure) {
         return Err(GenerationFailure::Cached(message));
@@ -72,7 +74,6 @@ where
             on_failure(&video, &message);
         }
     }
-    prune_cache_if_due();
 }
 
 /// Frames sampled evenly across the video, for the preview that runs while the
@@ -86,6 +87,7 @@ where
 /// cache that was never filled.
 pub fn preview(video: &Path) -> Option<Vec<PathBuf>> {
     let cache = cache_dir()?;
+    prune_cache_if_due();
     let key = fingerprint(video);
     let frames: Vec<PathBuf> = (0..PREVIEW_FRAMES)
         .map(|number| cache.join(format!("{key}-preview-{number}.jpg")))

@@ -1,9 +1,6 @@
 use crate::search::{tokenize_query, CandidateSet, SearchError, SearchProvider};
 use crate::search_log::SearchLogContext;
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashMap, path::PathBuf};
 
 pub struct OwnedIndexSearchProvider {
     database: PathBuf,
@@ -92,12 +89,6 @@ impl SearchProvider for OwnedIndexSearchProvider {
                     .map_err(|error| SearchError::Provider(error.to_string()))
             })
             .unwrap_or_default()
-    }
-
-    fn has_files_under(&self, folder: &Path) -> Option<bool> {
-        self.open_index()
-            .ok()
-            .and_then(|index| index.has_files_under(folder).ok())
     }
 
     fn revision(&self) -> u64 {
